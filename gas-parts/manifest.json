@@ -1,0 +1,74 @@
+{
+  "generatedAt": "2026-11-29T00:36:59.100Z",
+  "monolithicBytes": 9966257,
+  "cssBytes": 398609,
+  "jsBytes": 9566534,
+  "jsPartCount": 11,
+  "parts": [
+    {
+      "name": "Index.html",
+      "gasName": "Index",
+      "sizeBytes": 1890
+    },
+    {
+      "name": "CSS.html",
+      "gasName": "CSS",
+      "sizeBytes": 398609
+    },
+    {
+      "name": "JS_Part1.html",
+      "gasName": "JS_Part1",
+      "sizeBytes": 921678
+    },
+    {
+      "name": "JS_Part2.html",
+      "gasName": "JS_Part2",
+      "sizeBytes": 922165
+    },
+    {
+      "name": "JS_Part3.html",
+      "gasName": "JS_Part3",
+      "sizeBytes": 922867
+    },
+    {
+      "name": "JS_Part4.html",
+      "gasName": "JS_Part4",
+      "sizeBytes": 922467
+    },
+    {
+      "name": "JS_Part5.html",
+      "gasName": "JS_Part5",
+      "sizeBytes": 921866
+    },
+    {
+      "name": "JS_Part6.html",
+      "gasName": "JS_Part6",
+      "sizeBytes": 922413
+    },
+    {
+      "name": "JS_Part7.html",
+      "gasName": "JS_Part7",
+      "sizeBytes": 921972
+    },
+    {
+      "name": "JS_Part8.html",
+      "gasName": "JS_Part8",
+      "sizeBytes": 922216
+    },
+    {
+      "name": "JS_Part9.html",
+      "gasName": "JS_Part9",
+      "sizeBytes": 921850
+    },
+    {
+      "name": "JS_Part10.html",
+      "gasName": "JS_Part10",
+      "sizeBytes": 922880
+    },
+    {
+      "name": "JS_Part11.html",
+      "gasName": "JS_Part11",
+      "sizeBytes": 344767
+    }
+  ]
+}
