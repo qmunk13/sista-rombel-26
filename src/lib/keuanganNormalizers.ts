@@ -991,7 +991,7 @@ export function formatTagihanForSheet(t: KeuanganTagihan, idx: number) {
   const tglBayar = parseDateString(t.paidAt || t.tanggalBayar) || '';
   return {
     TagihanID: t.tagihanId || t.id || generateStructuredTagihanId(tglTagihan, nopdktVal, []),
-    nopdkt: nopdktVal,
+    NoPDKT: nopdktVal,
     NamaSiswa: t.namaSiswa || '',
     Kelas: t.kelasNama || t.kelasId || '',
     KodeBiaya: t.kodeBiaya || t.biayaId || '',
@@ -1062,39 +1062,26 @@ export function formatTabunganForSheet(t: KeuanganTabungan, idx: number) {
   const sName = t.namaSiswa || '';
   const kName = t.namaKelas || t.kelasNama || t.kelasId || t.studentClass || t.kelas || '';
 
+  const nopdktFallback = anyT.NoPDKT || anyT.nopdkt || anyT.noPdkt || (/^\d+$/.test(String(sId).replace(/^SIS_?/i, '')) ? String(sId).replace(/^SIS_?/i, '').padStart(3, '0') : '');
+  const resolvedSiswaId = sId || nopdktFallback;
+
   return {
     No: anyT.no || anyT.No || (idx + 1),
     TabunganID: tabId,
-    id: tabId,
-    NoPDKT: anyT.NoPDKT || anyT.nopdkt || anyT.noPdkt || ( /^\d+$/.test(String(sId).replace(/^SIS_?/i, '')) ? String(sId).replace(/^SIS_?/i, '').padStart(3, '0') : '' ),
-    SiswaID: sId,
-    siswaId: sId,
+    SiswaID: resolvedSiswaId,
     NISN: t.nisn || '',
     NamaSiswa: sName,
-    namaSiswa: sName,
-    KelasID: t.kelasId || '',
-    NamaKelas: kName,
     Kelas: kName,
     Tanggal: tgl,
-    TglTransaksi: tgl,
     Jenis: isSetor ? 'SETOR' : 'TARIK',
-    JenisTransaksi: isSetor ? 'SETOR' : 'TARIK',
     Debit: debit,
     Kredit: kredit,
-    Nominal: nom,
-    saldoSebelumnya: saldoPrev,
     SaldoSebelumnya: saldoPrev,
-    SaldoSetelahnya: saldoAfter,
-    SaldoSesudahnya: saldoAfter,
     SaldoAkhir: saldoAfter,
-    saldoAkhir: saldoAfter,
-    Saldo: saldoAfter,
     PetugasID: t.petugasId || t.createdBy || 'Bendahara',
     Keterangan: t.catatan || t.keterangan || (isSetor ? 'Setoran Tabungan' : 'Penarikan Tabungan'),
     Status: t.status || 'SUKSES',
-    CreatedAt: t.createdAt || new Date().toISOString(),
-    UpdatedAt: t.updatedAt || new Date().toISOString(),
-    Catatan: t.catatan || t.keterangan || ''
+    CreatedAt: t.createdAt || new Date().toISOString()
   };
 }
 

@@ -26,6 +26,7 @@ import {
 import { buildUnifiedBerkasSiswaRowsFromStudents } from '../lib/berkasRules';
 import { extractAnnualYearStatuses } from '../services/kenaikanKelasService';
 import { generateKenaikanKelasFromStudents } from '../services/kenaikanKelasService';
+import { canonicalizeSheetRows } from '../lib/sheetCanonicalizer';
 
 export interface SyncPayloadResult {
   totalTables: number;
@@ -352,23 +353,52 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
 
   const teachers = storeTeachers && storeTeachers.length > 0 ? storeTeachers : db.get('teachers');
   dataMap['GURU'] = (teachers || []).map((t: any, idx: number) => ({
-    ...t,
-    id: formatTextSafe(t.id || t.nip || `GURU-${idx + 1}`),
-    nip: formatTextSafe(t.nip || t.NIP || ''),
-    nik: formatTextSafe(t.nik || t.NIK || ''),
-    phone: formatTextSafe(t.phone || t.noHp || t.telepon || '')
+    GuruID: formatTextSafe(t.GuruID || t.id || t.nip || `GURU-${idx + 1}`),
+    NIK: formatTextSafe(t.NIK || t.nik || ''),
+    NIP: formatTextSafe(t.NIP || t.nip || ''),
+    NUPTK: formatTextSafe(t.NUPTK || t.nuptk || ''),
+    Nama: t.Nama || t.nama || t.name || t.NamaLengkap || '',
+    Gelar: t.Gelar || t.gelar || '',
+    JenisKelamin: t.JenisKelamin || t.jenisKelamin || t.gender || '',
+    TempatLahir: t.TempatLahir || t.tempatLahir || '',
+    TanggalLahir: t.TanggalLahir || t.tanggalLahir || '',
+    Agama: t.Agama || t.agama || '',
+    Alamat: t.Alamat || t.alamat || '',
+    NoHP: formatTextSafe(t.NoHP || t.noHp || t.phone || t.telepon || ''),
+    Email: t.Email || t.email || '',
+    Jabatan: t.Jabatan || t.jabatan || '',
+    WaliKelas: t.WaliKelas || t.waliKelas || '',
+    StatusKepegawaian: t.StatusKepegawaian || t.statusKepegawaian || '',
+    Pendidikan: t.Pendidikan || t.pendidikan || '',
+    Jurusan: t.Jurusan || t.jurusan || '',
+    TMT: t.TMT || t.tmt || '',
+    Status: t.Status || t.status || 'Aktif',
+    Foto: t.Foto || t.foto || t.fotoUrl || '',
+    CreatedAt: t.CreatedAt || t.createdAt || nowIso,
+    UpdatedAt: t.UpdatedAt || t.updatedAt || nowIso
   }));
 
   // Auto-generate Ortu & Yatim jika belum ada
   const savedOrtu = db.get('orang_tua');
   if (savedOrtu.length > 0) {
     dataMap['ORANG_TUA'] = savedOrtu.map((o: any, idx: number) => ({
-      ...o,
-      OrtuID: formatTextSafe(o.OrtuID || o.ortuId || `ORTU-${idx + 1}`),
+      OrtuID: formatTextSafe(o.OrtuID || o.ortuId || o.id || `ORTU-${idx + 1}`),
       SiswaID: formatTextSafe(o.SiswaID || o.siswaId || `SISWA-${idx + 1}`),
+      NamaSiswa: o.NamaSiswa || o.namaSiswa || '',
       NISN: formatTextSafe(o.NISN || o.nisn),
+      Hubungan: o.Hubungan || o.hubungan || '',
+      Nama: o.Nama || o.nama || '',
       NIK: formatTextSafe(o.NIK || o.nik),
-      NoHP: formatTextSafe(o.NoHP || o.noHp || o.phone)
+      TempatLahir: o.TempatLahir || o.tempatLahir || '',
+      TanggalLahir: o.TanggalLahir || o.tanggalLahir || '',
+      Pendidikan: o.Pendidikan || o.pendidikan || '',
+      Pekerjaan: o.Pekerjaan || o.pekerjaan || '',
+      Penghasilan: o.Penghasilan || o.penghasilan || '',
+      NoHP: formatTextSafe(o.NoHP || o.noHp || o.phone),
+      Alamat: o.Alamat || o.alamat || '',
+      StatusHidup: o.StatusHidup || o.statusHidup || 'Masih Hidup',
+      CreatedAt: o.CreatedAt || o.createdAt || nowIso,
+      UpdatedAt: o.UpdatedAt || o.updatedAt || nowIso
     }));
   } else {
     dataMap['ORANG_TUA'] = [];
@@ -1070,7 +1100,33 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   // Alias untuk kompatibilitas nama sheet ganda pada spreadsheet pengguna
   dataMap['CBT_UJIAN'] = dataMap['UJIAN'];
   dataMap['CBT_TOKEN'] = dataMap['TOKEN'];
-  dataMap['JADWAL_UJIAN'] = dataMap['UJIAN'];
+  dataMap['JADWAL_UJIAN'] = dataMap['UJIAN'].map((u: any) => ({
+    JadwalUjianID: u.UjianID,
+    UjianID: u.UjianID,
+    NamaUjian: u.NamaUjian,
+    Mapel: u.Mapel,
+    Kelas: u.Kelas,
+    Tanggal: u.Tanggal,
+    JamMulai: u.JamMulai,
+    JamSelesai: u.JamSelesai,
+    Ruang: u.Ruang || 'Ruang CBT',
+    Proktor: u.Proktor,
+    Token: u.Token,
+    Status: u.Status,
+    CreatedAt: u.CreatedAt,
+    NamaKelas: u.Kelas,
+    NamaMapel: u.Mapel,
+    BankSoalID: u.BankSoalID,
+    JenisUjian: u.JenisUjian,
+    Durasi: u.Durasi,
+    Peserta: u.Peserta,
+    JumlahSoal: u.JumlahSoal,
+    AcakSoal: u.AcakSoal,
+    AcakOpsi: u.AcakOpsi,
+    TampilkanNilai: u.TampilkanNilai,
+    NilaiRataRata: u.NilaiRataRata,
+    UpdatedAt: u.UpdatedAt
+  }));
 
   // SOAL (Ekstraksi butir soal murni non-dummy dari Bank Soal atau tabel soal tersendiri)
   const rawSoal = (db.get('cbt_exam_questions') as any[]) || (db.get('soal') as any[]) || [];
@@ -1385,20 +1441,18 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   // CBT Rapor Pendidikan (Asesmen Nasional, Mutu & Dimensi Kemdikbud)
   const rawRaporPendidikan = db.get('rapor_pendidikan_list') || [];
   dataMap['RAPOR_PENDIDIKAN'] = (Array.isArray(rawRaporPendidikan) ? rawRaporPendidikan : []).map((d: any, idx: number) => ({
-    DimensiID: d.id || `DIM-${idx + 1}`,
-    Tahun: d.tahun || '2026/2027',
-    Kode: d.kode || 'A.1',
-    NamaDimensi: d.nama || 'Dimensi Mutu',
-    Skor: Number(d.skor) || 0,
-    Delta: Number(d.delta) || 0,
-    Kategori: d.kategori || 'Cakap',
-    Warna: d.color || 'emerald',
-    Deskripsi: d.deskripsi || '',
-    RataNasional: Number(d.nasionalAvg) || 0,
-    RataKabupaten: Number(d.kabupatenAvg) || 0,
-    IndikatorJSON: JSON.stringify(d.indikatorList || []),
-    RekomendasiBenahi: d.rekomendasiBenahi || '',
-    UpdatedAt: new Date().toISOString()
+    RaporMutuID: d.RaporMutuID || d.DimensiID || d.id || `DIM-${idx + 1}`,
+    Tahun: d.Tahun || d.tahun || '2026/2027',
+    Jenjang: d.Jenjang || d.jenjang || 'Semua Jenjang',
+    KodeIndikator: d.KodeIndikator || d.Kode || d.kode || 'A.1',
+    NamaIndikator: d.NamaIndikator || d.NamaDimensi || d.nama || 'Dimensi Mutu',
+    SkorCapaian: Number(d.SkorCapaian ?? d.Skor ?? d.skor ?? 0),
+    LabelCapaian: d.LabelCapaian || d.Kategori || d.kategori || 'Cakap',
+    Kategori: d.Kategori || d.kategori || 'Mutu Pendidikan',
+    SkorTahunLalu: Number(d.SkorTahunLalu ?? d.nasionalAvg ?? 0),
+    DeltaPerubahan: Number(d.DeltaPerubahan ?? d.Delta ?? d.delta ?? 0),
+    RekomendasiPBD: d.RekomendasiPBD || d.RekomendasiBenahi || d.rekomendasiBenahi || '',
+    UpdatedAt: d.UpdatedAt || new Date().toISOString()
   }));
 
   // 6. SPMB & PENDAFTARAN
@@ -1609,12 +1663,24 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
     Status: t.Status || t.status || 'Aktif Mengumpulkan',
     NilaiRataRata: Number(t.NilaiRataRata || t.avg || 0),
     CreatedAt: formatTextSafe(t.CreatedAt || t.createdAt || new Date().toISOString().slice(0, 10)),
-    UpdatedAt: formatTextSafe(t.UpdatedAt || t.updatedAt || new Date().toISOString().slice(0, 10))
+    UpdatedAt: formatTextSafe(t.UpdatedAt || t.updatedAt || new Date().toISOString().slice(0, 10)),
+    TanggalMulai: t.TanggalMulai || t.tanggalMulai || '',
+    PublishStatus: t.PublishStatus || t.publishStatus || 'PUBLISHED',
+    ShowScoreToStudent: t.ShowScoreToStudent !== undefined ? String(t.ShowScoreToStudent) : 'TRUE',
+    SilabusID: t.SilabusID || t.silabusId || '',
+    KodeSubTugas: t.KodeSubTugas || t.kodeSubTugas || '',
+    TemaModul: t.TemaModul || t.temaModul || '',
+    TopikSubTugas: t.TopikSubTugas || t.topikSubTugas || '',
+    Semester: t.Semester || t.semester || activeSemStr || 'Ganjil',
+    FileUrl: t.FileUrl || t.fileUrl || '',
+    FileName: t.FileName || t.fileName || '',
+    JumlahSoal: Number(t.JumlahSoal || t.jumlahSoal || 0)
   }));
 
   const savedSubs = db.get('hasil_tugas_kbm') || db.get('assignment_submissions') || [];
   dataMap['PENGUMPULAN_TUGAS'] = (Array.isArray(savedSubs) ? savedSubs : []).map((p: any, idx: number) => {
     const parentTask = (Array.isArray(savedTugas) ? savedTugas : []).find((t: any) => (t.id || t.TugasID) === (p.tugasId || p.TugasID));
+    const nilaiNum = p.Nilai !== undefined && p.Nilai !== '' && p.Nilai !== null ? Number(p.Nilai) : (p.nilai !== undefined && p.nilai !== '' && p.nilai !== null ? Number(p.nilai) : (p.NilaiAkhir !== undefined && p.NilaiAkhir !== '' ? Number(p.NilaiAkhir) : ''));
     return {
       PengumpulanID: formatTextSafe(p.PengumpulanID || p.id || `PST-${p.tugasId || p.TugasID || 'TGS'}-${p.studentId || p.SiswaID || idx + 1}`),
       TugasID: formatTextSafe(p.TugasID || p.tugasId || ''),
@@ -1624,11 +1690,21 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
       NamaSiswa: p.NamaSiswa || p.studentName || p.name || 'Siswa',
       Kelas: p.Kelas || p.kelas || '',
       Status: p.Status || p.status || 'Belum Mengumpulkan',
-      Nilai: p.Nilai !== undefined && p.Nilai !== '' && p.Nilai !== null ? Number(p.Nilai) : (p.nilai !== undefined && p.nilai !== '' && p.nilai !== null ? Number(p.nilai) : ''),
+      Nilai: nilaiNum,
       CatatanGuru: p.CatatanGuru || p.catatanGuru || '',
       FileUrl: p.FileUrl || p.fileUrl || '',
       WaktuKumpul: formatTextSafe(p.WaktuKumpul || p.submittedAt || ''),
-      CreatedAt: formatTextSafe(p.CreatedAt || p.createdAt || new Date().toISOString().slice(0, 10))
+      CreatedAt: formatTextSafe(p.CreatedAt || p.createdAt || new Date().toISOString().slice(0, 10)),
+      KodeSubTugas: p.KodeSubTugas || p.kodeSubTugas || '',
+      Mapel: p.Mapel || p.mapel || parentTask?.mapel || parentTask?.Mapel || '',
+      SkorObjektif: p.SkorObjektif ?? '',
+      SkorEsai: p.SkorEsai ?? '',
+      NilaiAkhir: p.NilaiAkhir !== undefined && p.NilaiAkhir !== '' ? Number(p.NilaiAkhir) : nilaiNum,
+      StatusPenilaianEsai: p.StatusPenilaianEsai || '',
+      AlasanNilaiAi: p.AlasanNilaiAi || '',
+      AnswersJSON: p.AnswersJSON || '',
+      WaktuMulai: p.WaktuMulai || '',
+      UpdatedAt: p.UpdatedAt || ''
     };
   });
 
@@ -1642,28 +1718,30 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   const rawBerita = db.get('berita') || db.get('web_news') || [];
   const combinedMading = rawMading.length > 0 ? rawMading : rawBerita;
   dataMap['MADING_BERITA'] = (Array.isArray(combinedMading) ? combinedMading : []).map((m: any, idx: number) => ({
-    id: formatTextSafe(m.id || m.BeritaID || `BRT-${String(idx + 1).padStart(4, '0')}`),
-    judul: m.judul || m.Judul || 'Informasi Rombel',
-    kategori: m.kategori || m.Kategori || 'Pengumuman',
-    ringkasan: m.ringkasan || m.Ringkasan || '',
-    isi: m.isi || m.konten || m.Isi || '',
-    penulis: m.penulis || m.Penulis || 'Admin Rombel',
-    tanggal: formatTextSafe(m.tanggal || m.Tanggal || new Date().toISOString().slice(0, 10)),
-    status: m.status || m.Status || 'Published',
-    views: Number(m.views || m.Views || 0),
-    likes: Number(m.likes || m.Likes || 0),
-    pin: Boolean(m.pin || m.isPinned || false)
+    IDMading: formatTextSafe(m.IDMading || m.BeritaID || m.id || `BRT-${String(idx + 1).padStart(4, '0')}`),
+    Judul: m.Judul || m.judul || 'Informasi Rombel',
+    Kategori: m.Kategori || m.kategori || 'Pengumuman',
+    Konten: m.Konten || m.konten || m.isi || m.Isi || m.ringkasan || m.Ringkasan || '',
+    Penulis: m.Penulis || m.penulis || 'Admin Rombel',
+    PeranPenulis: m.PeranPenulis || m.peranPenulis || 'Admin',
+    TanggalPublikasi: formatTextSafe(m.TanggalPublikasi || m.tanggalPublikasi || m.tanggal || m.Tanggal || new Date().toISOString().slice(0, 10)),
+    Status: m.Status || m.status || 'Published',
+    Prioritas: m.Prioritas || m.prioritas || (m.pin || m.isPinned ? 'Penting' : 'Normal'),
+    TargetAudiens: m.TargetAudiens || m.targetAudiens || 'Semua',
+    GambarUrl: m.GambarUrl || m.gambarUrl || m.imageUrl || '',
+    LampiranUrl: m.LampiranUrl || m.lampiranUrl || '',
+    CreatedAt: formatTextSafe(m.CreatedAt || m.createdAt || new Date().toISOString().slice(0, 10))
   }));
 
   const savedYatim = db.get('yatim_piatu');
   if (savedYatim.length > 0) {
-    dataMap['YATIM_PIATU'] = savedYatim.map((y: any, idx: number) => ({
+    dataMap['YATIM_PIATU'] = savedYatim.map((y: any, idx: number) => canonicalizeSheetRows('YATIM_PIATU', [{
       ...y,
-      YatimID: formatTextSafe(y.YatimID || y.yatimId || `YTM-${idx + 1}`),
-      NoPDKT: formatTextSafe(y.NoPDKT || y.noPdkt || y.nis || y.id),
+      YatimID: formatTextSafe(y.YatimID || y.yatimId || y.id || `YTM-${idx + 1}`),
+      NoPDKT: formatTextSafe(y.NoPDKT || y.noPdkt || y.nopdkt || y.nis || y.id),
       NISN: formatTextSafe(y.NISN || y.nisn),
       NoHPWali: formatTextSafe(y.NoHPWali || y.noHpWali || y.noHp)
-    }));
+    }])[0]);
   } else {
     dataMap['YATIM_PIATU'] = students
       .filter((s: any) => {
@@ -1896,6 +1974,13 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   dataMap['KOKURIKULER'] = db.get('kokurikuler') || [];
   dataMap['SURAT_PENGAJUAN'] = db.get('surat_pengajuan') || [];
   dataMap['TEMPLATE_SURAT'] = db.get('template_surat') || [];
+
+  // Enforce official canonical column structure on every table while preserving leading apostrophes & year columns
+  for (const tblName of Object.keys(dataMap)) {
+    if (Array.isArray(dataMap[tblName]) && dataMap[tblName].length > 0) {
+      dataMap[tblName] = canonicalizeSheetRows(tblName, dataMap[tblName]);
+    }
+  }
 
   return dataMap;
 }

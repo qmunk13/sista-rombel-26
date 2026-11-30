@@ -896,7 +896,7 @@ export default function JadwalUjianTab({
     }
 
     // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
       console.warn('AutoSync push error on save question:', err);
     });
 
@@ -975,7 +975,7 @@ Kunci: A</pre>
     setBulkPasteText('');
 
     // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
       console.warn('AutoSync push error on bulk save questions:', err);
     });
 
@@ -1028,7 +1028,7 @@ Kunci: A</pre>
       }
 
       // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
         console.warn('AutoSync push error on excel question upload:', err);
       });
 
@@ -1104,7 +1104,7 @@ Kunci: A</pre>
     }
 
     // Langsung update Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN) dengan aman
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
       console.warn('AutoSync push error on delete question:', err);
     });
 
@@ -1152,7 +1152,7 @@ Kunci: A</pre>
       }
 
       // Langsung sinkron ke Google Spreadsheet
-      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
         console.warn('AutoSync push error on link bank soal:', err);
       });
 
@@ -1356,9 +1356,9 @@ Kunci: A</pre>
       }
     }
 
-    // Selaraskan jadwal ke seluruh sistem & langsung kirim ke Google Spreadsheet (Sheet UJIAN, CBT_UJIAN, JADWAL_UJIAN, TOKEN, JADWAL)
+    // Selaraskan jadwal ke seluruh sistem & langsung kirim ke Google Spreadsheet (Sheet UJIAN, CBT_UJIAN, JADWAL_UJIAN, TOKEN)
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN']).catch(err => {
       console.warn('AutoSync push error on save edit:', err);
     });
 
@@ -1415,7 +1415,7 @@ Kunci: A</pre>
     setUjianList(updated);
     onSaveDb(updated);
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN']).catch(err => {
       console.warn('AutoSync push error on batch reschedule:', err);
     });
 
@@ -1545,7 +1545,7 @@ Kunci: A</pre>
     onSaveDb(updated);
 
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
       console.warn('AutoSync push error on toggle status:', err);
     });
 

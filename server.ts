@@ -10,6 +10,7 @@ import { PDFDocument } from "pdf-lib";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { Pool } from "pg";
 import type { SheetGateway } from "./src/lib/tabunganPaymentEngine";
+import { canonicalizeSheetRow, canonicalizeSheetRows, getCanonicalSheetHeaders } from "./src/lib/sheetCanonicalizer";
 
 // Global process error handlers to ensure the dev server never unexpectedly terminates
 process.on("uncaughtException", (err) => {
@@ -1170,8 +1171,9 @@ async function mirrorRecordsToSupabase(
       return { mirrored: false, count: 0, error: supabaseMirrorState.lastError || "Tabel erp_sheet_records belum siap." };
     }
 
-    const cleanRows = (records || []).filter((r) => r && typeof r === "object");
     const canonicalSheet = resolveCanonicalSheetName(sheetName || "UNKNOWN") || "UNKNOWN";
+    const rawValidRows = (records || []).filter((r) => r && typeof r === "object");
+    const cleanRows = canonicalizeSheetRows(canonicalSheet, rawValidRows);
     const upperSheet = canonicalSheet.toUpperCase();
     const lookupVariants = resolveSheetLookupVariants(sheetName || canonicalSheet);
     const safeSchema = sanitizeSafeSchemaName(config.schemaName);
@@ -1724,9 +1726,10 @@ async function updateRecordInSupabase(
     }
   }
 
-  const mergedRow = matchedRow
+  const rawMergedRow = matchedRow
     ? { ...matchedRow, ...patch }
     : { ...(idKey ? { [idKey]: idValue } : {}), ...patch };
+  const mergedRow = canonicalizeSheetRow(canonicalSheet, rawMergedRow);
 
   const res = await mirrorRecordsToSupabase(canonicalSheet, [mergedRow], { forceEvenIfStandby: true });
   return { updated: res.mirrored, mergedRow };
@@ -2174,7 +2177,19 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
 
     let parsedAction = "";
     let parsedPayloadObj: any = null;
-    if (payload && typeof payload === "object") {
+    if (req.method === "GET") {
+      const qAction = String(req.query.action || "").trim();
+      const qSheet = String(req.query.sheetName || req.query.sheet || req.query.table || "").trim();
+      const qSsId = String(req.query.spreadsheetId || req.query.ssId || "").trim();
+      if (qAction) {
+        parsedAction = qAction;
+        parsedPayloadObj = {
+          action: qAction,
+          ...(qSheet ? { sheetName: qSheet, table: qSheet } : {}),
+          ...(qSsId ? { spreadsheetId: qSsId } : {})
+        };
+      }
+    } else if (payload && typeof payload === "object") {
       parsedPayloadObj = payload;
       parsedAction = String(payload.action || "");
     } else if (typeof payload === "string") {
@@ -2198,8 +2213,11 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
     // SUPABASE PRIMARY + SPREADSHEET BACKUP INTERCEPT (KESELURUHAN MODUL)
     // =========================================================================
     const proxySsId = String(parsedPayloadObj?.spreadsheetId || parsedPayloadObj?.ssId || DEFAULT_SETTINGS.spreadsheetId || "").trim();
+    const isSupabaseInterceptableGet =
+      req.method === "GET" &&
+      ["GET_SHEET", "read_table", "GET_ALL_SHEETS", "read_all", "read_all_tables"].includes(parsedAction);
     const canInterceptInSupabase =
-      req.method !== "GET" &&
+      (req.method !== "GET" || isSupabaseInterceptableGet) &&
       parsedPayloadObj &&
       !GAS_ONLY_ACTIONS.has(parsedAction) &&
       shouldUseSupabasePrimarySync();
@@ -2256,6 +2274,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
             let totalSynced = 0;
             const syncedTables: string[] = [];
             const skippedTables: string[] = [];
+            const canonicalBundle: Record<string, any[]> = {};
             for (const [sName, sRows] of Object.entries(sheetBundle)) {
               if (!Array.isArray(sRows)) continue;
               const canon = resolveCanonicalSheetName(sName);
@@ -2277,14 +2296,22 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                   continue;
                 }
               }
-              await mirrorRecordsToSupabase(canon, sRows, { forceEvenIfStandby: true, replaceSheet: true });
-              recentSheetUpdates.set(up, { rows: sRows, timestamp: Date.now() });
-              sheetDataCache.set(`${proxySsId}:${up}`, { rows: sRows, timestamp: Date.now() });
-              totalSynced += sRows.length;
+              const cleanRowsForTable = canonicalizeSheetRows(canon, sRows);
+              await mirrorRecordsToSupabase(canon, cleanRowsForTable, { forceEvenIfStandby: true, replaceSheet: true });
+              recentSheetUpdates.set(up, { rows: cleanRowsForTable, timestamp: Date.now() });
+              sheetDataCache.set(`${proxySsId}:${up}`, { rows: cleanRowsForTable, timestamp: Date.now() });
+              canonicalBundle[canon] = cleanRowsForTable;
+              totalSynced += cleanRowsForTable.length;
               syncedTables.push(canon);
             }
             bulkSyncCache = null;
-            enqueueGasProxyBackup(targetUrl, parsedPayloadObj, "MASS_SYNC_ALL");
+            const cleanMassBackupPayload = {
+              ...parsedPayloadObj,
+              ...(parsedPayloadObj.sheets ? { sheets: canonicalBundle } : {}),
+              ...(parsedPayloadObj.data ? { data: canonicalBundle } : {}),
+              ...(parsedPayloadObj.tables ? { tables: canonicalBundle } : {})
+            };
+            enqueueGasProxyBackup(targetUrl, cleanMassBackupPayload, "MASS_SYNC_ALL");
             return res.json({
               success: true,
               status: "success",
@@ -2334,10 +2361,10 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               }
             }
 
-            let nextRows = incomingRowsRaw;
+            let nextRows = canonicalizeSheetRows(canonicalTbl, incomingRowsRaw);
             if (isAppendMode) {
               const existingRows = await getFullSheetRows(canonicalTbl, proxySsId, targetUrl, { preferCacheMs: 15000 }).catch(() => [] as any[]);
-              nextRows = [...existingRows, ...incomingRowsRaw];
+              nextRows = canonicalizeSheetRows(canonicalTbl, [...existingRows, ...incomingRowsRaw]);
             }
 
             if (incomingRowsRaw.length > 0 || forceTruncate || isAppendMode) {
@@ -2361,7 +2388,11 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                   }
                 }
                 bulkSyncCache = null;
-                enqueueGasProxyBackup(targetUrl, parsedPayloadObj, `${parsedAction}:${canonicalTbl}`);
+                enqueueGasProxyBackup(
+                  targetUrl,
+                  { ...parsedPayloadObj, data: nextRows, ...(parsedPayloadObj.records ? { records: nextRows } : {}), ...(parsedPayloadObj.rows ? { rows: nextRows } : {}) },
+                  `${parsedAction}:${canonicalTbl}`
+                );
                 return res.json({
                   success: true,
                   status: "success",
@@ -2383,11 +2414,12 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
           canonicalTbl
         ) {
           const singleRec = parsedPayloadObj.recordData || parsedPayloadObj.record || parsedPayloadObj.data;
-          const recsToInsert = Array.isArray(singleRec)
+          const rawRecsToInsert = Array.isArray(singleRec)
             ? singleRec.filter((r: any) => r && typeof r === "object")
             : singleRec && typeof singleRec === "object"
               ? [singleRec]
               : [];
+          const recsToInsert = canonicalizeSheetRows(canonicalTbl, rawRecsToInsert);
           if (recsToInsert.length > 0) {
             const mirrorRes = await mirrorRecordsToSupabase(canonicalTbl, recsToInsert, {
               forceEvenIfStandby: true,
@@ -2399,13 +2431,17 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               recsToInsert.forEach((nr) => {
                 const nId = deriveStableRecordId(canonicalTbl, nr, 0);
                 const idx = dedupMerged.findIndex((er, i) => deriveStableRecordId(canonicalTbl, er, i) === nId);
-                if (idx >= 0) dedupMerged[idx] = { ...dedupMerged[idx], ...nr };
+                if (idx >= 0) dedupMerged[idx] = canonicalizeSheetRow(canonicalTbl, { ...dedupMerged[idx], ...nr });
                 else dedupMerged.push(nr);
               });
               recentSheetUpdates.set(upperTbl, { rows: dedupMerged, timestamp: Date.now() });
               if (proxySsId) sheetDataCache.set(`${proxySsId}:${upperTbl}`, { rows: dedupMerged, timestamp: Date.now() });
               bulkSyncCache = null;
-              enqueueGasProxyBackup(targetUrl, parsedPayloadObj, `${parsedAction}:${canonicalTbl}`);
+              enqueueGasProxyBackup(
+                targetUrl,
+                { ...parsedPayloadObj, recordData: Array.isArray(singleRec) ? recsToInsert : recsToInsert[0] },
+                `${parsedAction}:${canonicalTbl}`
+              );
               return res.json({
                 success: true,
                 status: "success",
@@ -2425,7 +2461,8 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
           const idKey = String(parsedPayloadObj.idKey || parsedPayloadObj.key || "id").trim();
           const idVal = String(parsedPayloadObj.idValue ?? parsedPayloadObj.id ?? patchRec?.[idKey] ?? "").trim();
           if (patchRec && typeof patchRec === "object" && idVal) {
-            const updRes = await updateRecordInSupabase(canonicalTbl, idKey, idVal, patchRec);
+            const cleanPatch = canonicalizeSheetRow(canonicalTbl, patchRec);
+            const updRes = await updateRecordInSupabase(canonicalTbl, idKey, idVal, cleanPatch);
             if (updRes.updated) {
               const refreshed = await readSheetFromSupabase(canonicalTbl);
               if (refreshed) {
@@ -2436,7 +2473,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                 if (proxySsId) sheetDataCache.delete(`${proxySsId}:${upperTbl}`);
               }
               bulkSyncCache = null;
-              enqueueGasProxyBackup(targetUrl, parsedPayloadObj, `UPDATE:${canonicalTbl}`);
+              enqueueGasProxyBackup(targetUrl, { ...parsedPayloadObj, recordData: updRes.mergedRow }, `UPDATE:${canonicalTbl}`);
               return res.json({
                 success: true,
                 status: "success",
@@ -4078,7 +4115,7 @@ app.post("/api/cbt/save-question", async (req, res) => {
     const bankId = bankPackage?.BankSoalID || bankPackage?.id || `BNK-${Date.now()}`;
     const qId = question?.DetailSoalID || `SOAL-${bankId}-${question?.id || question?.NomorSoal || Date.now()}`;
 
-    const recordData = {
+    const recordData = canonicalizeSheetRow('SOAL', {
       DetailSoalID: qId,
       UjianID: question?.UjianID || bankId,
       BankSoalID: bankId,
@@ -4087,6 +4124,8 @@ app.post("/api/cbt/save-question", async (req, res) => {
       Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || 'Paket C',
       NomorSoal: question?.id || question?.NomorSoal || 1,
       Pertanyaan: question?.pertanyaan || question?.Pertanyaan || '',
+      LinkGambar: question?.LinkGambar || question?.gambar || '',
+      GambarIlustrasiUrl: question?.GambarIlustrasiUrl || question?.GAMBAR_URL || '',
       TipeSoal: question?.tipe || question?.TipeSoal || 'Pilihan Ganda',
       PilihanA: question?.opsi?.a || question?.PilihanA || '',
       PilihanB: question?.opsi?.b || question?.PilihanB || '',
@@ -4096,8 +4135,9 @@ app.post("/api/cbt/save-question", async (req, res) => {
       KunciJawaban: String(question?.kunci || question?.KunciJawaban || 'a').toLowerCase(),
       PembahasanRasional: question?.pembahasan || question?.PembahasanRasional || '',
       Bobot: question?.bobot || question?.Bobot || 5,
+      IsRequired: question?.IsRequired !== undefined ? String(question.IsRequired).toUpperCase() : 'TRUE',
       CreatedAt: question?.CreatedAt || new Date().toISOString()
-    };
+    });
 
     if (useSbPrimary) {
       if (action === 'UPDATE') {
@@ -4222,7 +4262,7 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
       return res.status(400).json({ success: false, error: "Script URL Google Apps Script tidak terkonfigurasi." });
     }
 
-    // Helper to format a package record for Sheet BANK_SOAL
+    // Helper to format a package record for Sheet BANK_SOAL (Canonical Columns Only)
     const formatBankPackageRecord = (pkg: any) => {
       const bId = String(pkg.BankSoalID || pkg.id || `BNK-${Date.now()}`).trim();
       const rawK = String(pkg.Kelas || pkg.kelas || '4');
@@ -4231,36 +4271,45 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
       const mapelVal = pkg.mapel || pkg.Mapel || 'Mata Pelajaran';
       const judulVal = pkg.judul || pkg.Judul || pkg.namaPaket || pkg.NamaPaket || `${pkg.jenisUjian || pkg.JenisUjian || 'Paket Soal'} — ${mapelVal}`;
       const jenjangVal = pkg.jenjang || pkg.Jenjang || (Number(cleanK) <= 6 ? 'Paket A' : Number(cleanK) <= 9 ? 'Paket B' : 'Paket C');
-      return {
+      return canonicalizeSheetRow('BANK_SOAL', {
         BankSoalID: bId,
-        id: bId,
-        Judul: judulVal,
-        NamaPaket: judulVal,
         Mapel: mapelVal,
-        mapel: mapelVal,
         Kelas: cleanK,
-        kelas: cleanK,
-        Jenjang: jenjangVal,
-        Semester: pkg.semester || pkg.Semester || 'Ganjil',
-        TahunAjaran: pkg.tahunAjaran || pkg.TahunAjaran || '',
         Kurikulum: pkg.kurikulum || pkg.Kurikulum || 'Kurikulum Merdeka',
+        JenisAsesmen: pkg.jenisAsesmen || pkg.JenisAsesmen || pkg.jenisUjian || pkg.JenisUjian || '',
+        Durasi: Number(pkg.durasi || pkg.Durasi || pkg.durasiMenit || 60),
         Guru: pkg.guru || pkg.Guru || 'Tim Guru',
         JumlahSoal: cleanSoal.length || Number(pkg.jumlahSoal || pkg.JumlahSoal || 0),
         TipeSoal: pkg.tipeSoal || pkg.TipeSoal || `${cleanSoal.length} Butir Soal`,
-        JenisUjian: pkg.jenisUjian || pkg.JenisUjian || pkg.jenisAsesmen || pkg.JenisAsesmen || '',
         Kesulitan: pkg.kesulitan || pkg.Kesulitan || 'Sedang',
+        FolderDriveGambar: pkg.folderDriveGambar || pkg.FolderDriveGambar || '',
         Status: pkg.status || pkg.Status || 'Siap Digunakan',
+        SoalJSON: typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.length > 5 ? pkg.SoalJSON : JSON.stringify(cleanSoal),
+        CreatedAt: pkg.createdAt || pkg.CreatedAt || new Date().toISOString(),
+        UpdatedAt: new Date().toISOString(),
+        KKM: Number(pkg.kkm || pkg.KKM || 75),
+        AcakSoal: pkg.acakSoal ?? pkg.AcakSoal ?? 'YA',
+        AcakOpsi: pkg.acakOpsi ?? pkg.AcakOpsi ?? 'YA',
+        TampilkanNilai: pkg.tampilkanNilai ?? pkg.TampilkanNilai ?? 'YA',
+        Token: pkg.token || pkg.Token || '',
+        TahunAjaran: pkg.tahunAjaran || pkg.TahunAjaran || '',
+        Semester: pkg.semester || pkg.Semester || 'Ganjil',
+        Jenjang: jenjangVal,
+        Topik: pkg.topik || pkg.Topik || '',
+        KodeSubTugas: pkg.kodeSubTugas || pkg.KodeSubTugas || '',
+        SilabusID: pkg.silabusId || pkg.SilabusID || '',
+        SilabusNo: pkg.silabusNo ?? pkg.SilabusNo ?? pkg.no ?? '',
+        Bab: pkg.bab || pkg.Bab || '',
+        SubBab: pkg.subBab || pkg.SubBab || '',
+        TemaModul: pkg.temaModul || pkg.TemaModul || '',
+        Judul: judulVal,
+        NamaPaket: judulVal,
+        JenisUjian: pkg.jenisUjian || pkg.JenisUjian || pkg.jenisAsesmen || pkg.JenisAsesmen || '',
         StatusValidasi: pkg.statusValidasi || pkg.StatusValidasi || 'TERVALIDASI',
         VersiSoal: Number(pkg.versiSoal || pkg.VersiSoal || 1),
         TotalBobot: Number(pkg.totalBobot || pkg.TotalBobot || 100),
-        Topik: pkg.topik || pkg.Topik || '',
-        TopikSubTugas: pkg.topikSubTugas || pkg.TopikSubTugas || '',
-        TemaModul: pkg.temaModul || pkg.TemaModul || '',
-        KodeSubTugas: pkg.kodeSubTugas || pkg.KodeSubTugas || '',
-        SilabusID: pkg.silabusId || pkg.SilabusID || '',
-        SoalJSON: typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.length > 5 ? pkg.SoalJSON : JSON.stringify(cleanSoal),
-        UpdatedAt: new Date().toISOString()
-      };
+        TopikSubTugas: pkg.topikSubTugas || pkg.TopikSubTugas || ''
+      });
     };
 
     const formatSoalRowForSheet = (q: any, bId: string, pkgRecord: any, pkgJenjang: string, qIdx: number) => {
@@ -4271,7 +4320,7 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
       const tipeSoalVal = q.TIPE || q.tipe || q.TipeSoal || 'PG';
 
       let parsedOpts: any[] = [];
-      const rawOpts = q.Options !== undefined ? q.Options : q.options;
+      const rawOpts = q.Options !== undefined ? q.Options : (q.OptionsJSON !== undefined ? q.OptionsJSON : q.options);
       if (Array.isArray(rawOpts)) {
         parsedOpts = rawOpts;
       } else if (typeof rawOpts === 'string' && rawOpts.trim().length > 0) {
@@ -4289,45 +4338,39 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
 
       const rawKey = q.CorrectAnswer !== undefined ? q.CorrectAnswer : (q.KunciJawaban !== undefined ? q.KunciJawaban : (q.kunci ?? 'a'));
       const keyString = typeof rawKey === 'string' ? rawKey : JSON.stringify(rawKey);
-      const optionsString = typeof q.Options === 'string' ? q.Options : JSON.stringify(parsedOpts.length > 0 ? parsedOpts : [pilihanA, pilihanB, pilihanC, pilihanD, pilihanE].filter(Boolean));
+      const optionsString = typeof rawOpts === 'string' ? rawOpts : JSON.stringify(parsedOpts.length > 0 ? parsedOpts : [pilihanA, pilihanB, pilihanC, pilihanD, pilihanE].filter(Boolean));
       const bobotVal = Number(q.BOBOT !== undefined ? q.BOBOT : (q.Bobot !== undefined ? q.Bobot : (q.bobot || 5)));
 
-      return {
+      return canonicalizeSheetRow('SOAL', {
         DetailSoalID: qDetailId,
-        SOAL_ID: q.SOAL_ID || qDetailId,
         UjianID: q.UjianID || bId,
         BankSoalID: bId,
-        MAPEL_ID: q.MAPEL_ID || bId,
-        MataPelajaran: q.MAPEL || pkgRecord.Mapel,
-        MAPEL: q.MAPEL || pkgRecord.Mapel,
-        Kelas: q.KELAS || pkgRecord.Kelas,
-        KELAS: q.KELAS || pkgRecord.Kelas,
-        Jenjang: q.jenjang || q.Jenjang || pkgJenjang,
-        Semester: q.semester || pkgRecord.Semester || 'Ganjil',
+        MataPelajaran: q.MataPelajaran || q.MAPEL || pkgRecord.Mapel,
+        Kelas: q.Kelas || q.KELAS || pkgRecord.Kelas,
+        Jenjang: q.Jenjang || q.jenjang || pkgJenjang,
         NomorSoal: qNum,
         Pertanyaan: cleanPertanyaan,
-        PERTANYAAN: cleanPertanyaan,
-        GAMBAR_URL: q.GAMBAR_URL || q.gambar || '',
+        LinkGambar: q.LinkGambar || q.gambar || q.GAMBAR_URL || '',
+        GambarIlustrasiUrl: q.GambarIlustrasiUrl || q.GAMBAR_URL || q.gambar || '',
         TipeSoal: tipeSoalVal,
-        TIPE: tipeSoalVal,
-        Options: optionsString,
         PilihanA: pilihanA,
         PilihanB: pilihanB,
         PilihanC: pilihanC,
         PilihanD: pilihanD,
         PilihanE: pilihanE,
         KunciJawaban: keyString,
-        CorrectAnswer: keyString,
-        IsRequired: q.IsRequired !== undefined ? String(q.IsRequired).toUpperCase() : 'TRUE',
         PembahasanRasional: q.pembahasan || q.PembahasanRasional || '',
         Bobot: bobotVal,
-        BOBOT: bobotVal,
-        'tema Modul': q['tema Modul'] || q.temaModul || pkgRecord.TemaModul || '',
-        'sub Ke': q['sub Ke'] || q.subKe || qNum,
-        'kode Sub Tugas': q['kode Sub Tugas'] || q.kodeSubTugas || pkgRecord.KodeSubTugas || '',
-        'topik Sub Tugas': q['topik Sub Tugas'] || q.topikSubTugas || pkgRecord.TopikSubTugas || '',
-        CreatedAt: q.CreatedAt || new Date().toISOString()
-      };
+        CreatedAt: q.CreatedAt || new Date().toISOString(),
+        UpdatedAt: new Date().toISOString(),
+        SilabusID: pkgRecord.SilabusID || q.SilabusID || '',
+        KodeSubTugas: q.KodeSubTugas || q['kode Sub Tugas'] || q.kodeSubTugas || pkgRecord.KodeSubTugas || '',
+        TemaModul: q.TemaModul || q['tema Modul'] || q.temaModul || pkgRecord.TemaModul || '',
+        TopikSubTugas: q.TopikSubTugas || q['topik Sub Tugas'] || q.topikSubTugas || pkgRecord.TopikSubTugas || '',
+        OptionsJSON: optionsString,
+        Semester: q.Semester || q.semester || pkgRecord.Semester || 'Ganjil',
+        IsRequired: q.IsRequired !== undefined ? String(q.IsRequired).toUpperCase() : 'TRUE'
+      });
     };
 
     if (action === 'DELETE_PACKAGE') {
@@ -6060,7 +6103,7 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
     appendRow: async (sheetName: string, row: Record<string, any>) => {
       const upper = sheetName.trim().toUpperCase();
       const canonical = resolveCanonicalSheetName(sheetName);
-      const safeRow = normalizeRawGasRow(row);
+      const safeRow = canonicalizeSheetRow(canonical, normalizeRawGasRow(row));
       const resMirror = await mirrorRecordsToSupabase(canonical, [safeRow], {
         forceEvenIfStandby: true,
         replaceSheet: false
@@ -6085,7 +6128,7 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
     updateRow: async (sheetName: string, idKey: string, idValue: string, patch: Record<string, any>) => {
       const upper = sheetName.trim().toUpperCase();
       const canonical = resolveCanonicalSheetName(sheetName);
-      const safePatch = normalizeRawGasRow(patch);
+      const safePatch = canonicalizeSheetRow(canonical, normalizeRawGasRow(patch));
       const updRes = await updateRecordInSupabase(canonical, idKey, idValue, safePatch);
       if (!updRes.updated) {
         throw new Error(`Gagal memperbarui baris ${idValue} di Supabase sheet ${upper}.`);
@@ -6116,7 +6159,7 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
       if (!Array.isArray(rows) || (rows.length === 0 && !forceTruncate)) {
         return;
       }
-      const safeRows = normalizeRawGasSheetRows(rows);
+      const safeRows = canonicalizeSheetRows(canonical, normalizeRawGasSheetRows(rows));
       const resMirror = await mirrorRecordsToSupabase(canonical, safeRows, {
         forceEvenIfStandby: true,
         replaceSheet: true
@@ -6447,15 +6490,15 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
         allocator.reserve(safeId);
 
         item.KasID = safeId;
-        if ('kasId' in item) item.kasId = safeId;
-        if ('id' in item) item.id = safeId;
+        delete item.kasId;
+        delete item.id;
         item.Tanggal = kasEngine.parseDateJakarta(item.Tanggal || item.tanggal) || kasEngine.getTodayJakartaYmd();
         item.Jenis = isKeluar ? 'KELUAR' : 'MASUK';
         item.Nominal = nom;
         item.Masuk = isKeluar ? 0 : nom;
         item.Keluar = isKeluar ? nom : 0;
-        item.Debit = isKeluar ? 0 : nom;
-        item.Kredit = isKeluar ? nom : 0;
+        delete item.Debit;
+        delete item.Kredit;
         if (!item.Referensi) item.Referensi = item.noReferensi || '-';
         if (!item.Status) item.Status = 'SUKSES';
         if (!item.CreatedAt) item.CreatedAt = new Date().toISOString();
@@ -6551,7 +6594,6 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
           No: maxNoTab + 1,
           TabunganID: tabunganId,
           SiswaID: resolvedSiswaId,
-          NoPDKT: nopdktCode,
           NISN: resolvedNisn,
           NamaSiswa: resolvedNama,
           Kelas: resolvedKelas,
@@ -6559,16 +6601,15 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
           Jenis: 'TARIK',
           Debit: 0,
           Kredit: kasItem.Nominal,
-          Nominal: kasItem.Nominal,
-          saldoSebelumnya: saldoTabunganSebelum,
+          SaldoSebelumnya: saldoTabunganSebelum,
           SaldoAkhir: Math.max(0, saldoTabunganSebelum - kasItem.Nominal),
+          PetugasID: kasItem.Petugas || kasItem.PetugasID || 'Bendahara Sekolah',
           Keterangan: `Penarikan Tabungan (${kasItem.KasID}): ${kasItem.Keterangan}${refLabel}`,
-          Petugas: kasItem.Petugas || kasItem.PetugasID || 'Bendahara Sekolah',
           Status: 'SUKSES',
           CreatedAt: kasItem.CreatedAt
         };
 
-        let finalTabunganRows = [...existingTabungan, draftTabunganRow];
+        let finalTabunganRows = [...existingTabungan, { ...draftTabunganRow, NoPDKT: nopdktCode, Nominal: kasItem.Nominal }];
         let tabShift = false;
         let finalSaldoSebelum = saldoTabunganSebelum;
         let finalSaldoSesudah = Math.max(0, saldoTabunganSebelum - kasItem.Nominal);
@@ -6584,21 +6625,21 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
           if (matchedTab) {
             finalSaldoSebelum = normMod.parseNumeric(matchedTab.saldoSebelumnya ?? matchedTab.SaldoSebelumnya ?? saldoTabunganSebelum);
             finalSaldoSesudah = normMod.parseNumeric(matchedTab.SaldoAkhir ?? matchedTab.saldoAkhir ?? matchedTab.Saldo ?? finalSaldoSesudah);
-            draftTabunganRow.saldoSebelumnya = finalSaldoSebelum;
+            draftTabunganRow.SaldoSebelumnya = finalSaldoSebelum;
             draftTabunganRow.SaldoAkhir = finalSaldoSesudah;
           }
         }
 
         delete kasItem.ambilDariTabungan;
-        kasItem.NoPDKT = nopdktCode;
+        delete kasItem.NoPDKT;
 
         linkedTabunganInfo = {
           tabunganId,
-          tabunganRow: normalizeRawGasRow(draftTabunganRow),
+          tabunganRow: canonicalizeSheetRow('TABUNGAN', normalizeRawGasRow(draftTabunganRow)),
           saldoTabunganSebelum: finalSaldoSebelum,
           saldoTabunganSesudah: finalSaldoSesudah,
-          finalTabunganRows: normalizeRawGasSheetRows(finalTabunganRows),
-          existingTabunganRows: normalizeRawGasSheetRows(existingTabungan),
+          finalTabunganRows: canonicalizeSheetRows('TABUNGAN', normalizeRawGasSheetRows(finalTabunganRows)),
+          existingTabunganRows: canonicalizeSheetRows('TABUNGAN', normalizeRawGasSheetRows(existingTabungan)),
           usedFullSync: tabShift,
           writtenToSheet: false
         };
@@ -6734,11 +6775,8 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
               : finalRows[finalRows.length - 1];
             if (matchedUpdated) {
               record.TabunganID = matchedUpdated.TabunganID || record.TabunganID;
-              record.saldoSebelumnya = matchedUpdated.saldoSebelumnya;
-              record.SaldoSebelumnya = matchedUpdated.saldoSebelumnya;
-              record.SaldoAkhir = matchedUpdated.SaldoAkhir;
-              record.saldoAkhir = matchedUpdated.SaldoAkhir;
-              record.Saldo = matchedUpdated.SaldoAkhir;
+              record.SaldoSebelumnya = matchedUpdated.SaldoSebelumnya ?? matchedUpdated.saldoSebelumnya ?? 0;
+              record.SaldoAkhir = matchedUpdated.SaldoAkhir ?? matchedUpdated.saldoAkhir ?? 0;
             }
           }
         }
@@ -6758,9 +6796,9 @@ app.post("/api/keuangan/transaksi", async (req, res) => {
       });
     }
 
-    // Always normalize pure calendar dates (Asia/Jakarta) before persisting back to Google Sheets
-    finalRows = normalizeRawGasSheetRows(finalRows);
-    const safeSingleRecord = record ? normalizeRawGasRow(record) : record;
+    // Always normalize pure calendar dates (Asia/Jakarta) & enforce canonical columns before persisting
+    finalRows = canonicalizeSheetRows(targetTable, normalizeRawGasSheetRows(finalRows));
+    const safeSingleRecord = record ? canonicalizeSheetRow(targetTable, normalizeRawGasRow(record)) : record;
 
     // 2b. Jika Kas Keluar diambil dari Tabungan Siswa, catat TAR_<NOPDKT>_<seq> ke Sheet TABUNGAN terlebih dahulu
     if (linkedTabunganInfo) {
@@ -7259,12 +7297,12 @@ app.post("/api/absensi/save", async (req, res) => {
         const nisn = cleanNisn(r.NISN || r.nisn);
         const nama = String(r.NamaSiswa || r.namaSiswa || r.name || '').trim();
         const aid = String(r.AbsenID || r.absenId || '').trim() || `abs-${sid || nisn || nama || idx}-${tgl}`;
-        return {
+        return canonicalizeSheetRow('ABSENSI', {
           ...r,
           AbsenID: aid,
           Tanggal: tgl || r.Tanggal || '',
           NISN: nisn || r.NISN || '',
-        };
+        });
       });
 
     // Format new incoming records cleanly (tanpa JamMasuk/JamPulang/Terlambat, murni sesuai input)
@@ -7740,29 +7778,40 @@ app.post("/api/sosial/santunan", async (req, res) => {
       return res.status(400).json({ success: false, error: "Data penyaluran santunan kosong." });
     }
 
-    const formattedLog = {
-      BantuanID: String(raw.bantuanId || raw.BantuanID || raw.id || `SNT-${Date.now()}-${Math.floor(Math.random()*1000)}`).trim(),
+    const bantuanIdVal = String(raw.bantuanId || raw.BantuanID || raw.santunanId || raw.SantunanID || raw.id || `SNT-${Date.now()}-${Math.floor(Math.random()*1000)}`).trim();
+    const tglVal = String(raw.tanggalPenyaluran || raw.TanggalPenyaluran || raw.tanggal || raw.Tanggal || new Date().toISOString().slice(0, 10)).trim();
+    const donaturVal = String(raw.sumberDana || raw.SumberDana_Donatur || raw.donatur || raw.Donatur_Sumber || 'Kas Yayasan').trim();
+    const buktiVal = String(raw.buktiPenyaluranUrl || raw.BuktiPenyaluranUrl || raw.buktiUrl || raw.BuktiUrl || '-').trim();
+    const statusVal = String(raw.statusPenyaluran || raw.StatusPenyaluran || raw.status || raw.Status || 'Tersalurkan').trim();
+    const formattedLog = canonicalizeSheetRow('SANTUNAN_LOG', {
+      SantunanID: bantuanIdVal,
+      BantuanID: bantuanIdVal,
+      Tanggal: tglVal,
+      TanggalPenyaluran: tglVal,
+      TahunAjaran: String(raw.tahunAjaran || raw.TahunAjaran || settings.tahunPelajaran || '2026/2027').trim(),
+      Semester: String(raw.semester || raw.Semester || settings.semester || 'Ganjil').trim(),
+      KategoriProgram: String(raw.kategoriProgram || raw.KategoriProgram || 'Santunan Sosial').trim(),
+      JenisBantuan: String(raw.jenisBantuan || raw.JenisBantuan || 'Santunan Yatim').trim(),
+      KategoriPenerima: String(raw.kategoriPenerima || raw.KategoriPenerima || 'Yatim').trim(),
       SiswaID: String(raw.siswaId || raw.SiswaID || raw.id || '-').trim(),
       NoPDKT: String(raw.noPdkt || raw.NoPDKT || raw.nopdkt || '-').trim(),
       NISN: String(raw.nisn || raw.NISN || '-').trim(),
       NamaSiswa: String(raw.namaSiswa || raw.NamaSiswa || raw.nama || '-').trim(),
       Kelas: String(raw.kelas || raw.Kelas || '-').trim(),
       Kelurahan: String(raw.kelurahan || raw.Kelurahan || '-').trim(),
-      TahunAjaran: String(raw.tahunAjaran || raw.TahunAjaran || settings.tahunPelajaran || '2026/2027').trim(),
-      Semester: String(raw.semester || raw.Semester || settings.semester || 'Ganjil').trim(),
-      JenisBantuan: String(raw.jenisBantuan || raw.JenisBantuan || 'Santunan Yatim').trim(),
-      KategoriPenerima: String(raw.kategoriPenerima || raw.KategoriPenerima || 'Yatim').trim(),
       Nominal: Number(raw.nominal || raw.Nominal || 0),
       BentukBantuan: String(raw.bentukBantuan || raw.BentukBantuan || 'Uang Tunai').trim(),
-      SumberDana_Donatur: String(raw.sumberDana || raw.SumberDana_Donatur || raw.donatur || 'Kas Yayasan').trim(),
-      TanggalPenyaluran: String(raw.tanggalPenyaluran || raw.TanggalPenyaluran || raw.tanggal || new Date().toISOString().slice(0, 10)).trim(),
-      StatusPenyaluran: String(raw.statusPenyaluran || raw.StatusPenyaluran || 'Tersalurkan').trim(),
-      BuktiPenyaluranUrl: String(raw.buktiPenyaluranUrl || raw.BuktiPenyaluranUrl || raw.buktiUrl || '-').trim(),
+      Donatur_Sumber: donaturVal,
+      SumberDana_Donatur: donaturVal,
+      Penyalur: String(raw.petugas || raw.Penyalur || raw.PetugasID || 'Admin Layanan Sosial').trim(),
+      BuktiUrl: buktiVal,
+      BuktiPenyaluranUrl: buktiVal,
       Keterangan: String(raw.keterangan || raw.Keterangan || '').trim(),
-      PetugasID: String(raw.petugas || raw.PetugasID || 'Admin Layanan Sosial').trim(),
+      Status: statusVal,
+      StatusPenyaluran: statusVal,
       CreatedAt: raw.CreatedAt || raw.createdAt || new Date().toISOString(),
       UpdatedAt: new Date().toISOString()
-    };
+    });
 
     if (shouldUseSupabasePrimarySync()) {
       await mirrorRecordsToSupabase('SANTUNAN_LOG', [formattedLog], { forceEvenIfStandby: true, replaceSheet: false });
@@ -7820,22 +7869,19 @@ app.post("/api/game-edukatif/submit-skor", async (req, res) => {
       return res.status(400).json({ success: false, error: "Data skor game edukatif kosong." });
     }
 
-    const formattedScore = {
+    const formattedScore = canonicalizeSheetRow('GAME_EDUKATIF_SKOR', {
       SkorID: String(raw.skorId || raw.SkorID || raw.id || `GAME-${Date.now()}-${Math.floor(Math.random()*1000)}`).trim(),
+      NamaGame: String(raw.namaGame || raw.NamaGame || 'Game Edukatif').trim(),
+      Kategori: String(raw.kategori || raw.Kategori || raw.kategoriGame || raw.KategoriGame || 'Akademik').trim(),
       SiswaID: String(raw.siswaId || raw.SiswaID || raw.nopdkt || raw.nisn || '-').trim(),
       NamaSiswa: String(raw.namaSiswa || raw.NamaSiswa || raw.nama || 'Siswa Mandiri').trim(),
       Kelas: String(raw.kelas || raw.Kelas || '-').trim(),
-      GameID: String(raw.gameId || raw.GameID || 'game-edukatif').trim(),
-      NamaGame: String(raw.namaGame || raw.NamaGame || 'Game Edukatif').trim(),
-      KategoriGame: String(raw.kategoriGame || raw.KategoriGame || 'Akademik').trim(),
       Skor: Number(raw.skor || raw.Skor || 0),
       Level: String(raw.level || raw.Level || '1').trim(),
-      WaktuBermain: String(raw.waktuBermain || raw.WaktuBermain || new Date().toLocaleTimeString('id-ID')).trim(),
-      DurasiDetik: Number(raw.durasiDetik || raw.DurasiDetik || 60),
-      Akurasi: Number(raw.akurasi || raw.Akurasi || 100),
+      WaktuDetik: Number(raw.waktuDetik || raw.WaktuDetik || raw.durasiDetik || raw.DurasiDetik || 60),
       Tanggal: String(raw.tanggal || raw.Tanggal || new Date().toISOString().slice(0, 10)).trim(),
       CreatedAt: raw.CreatedAt || raw.createdAt || new Date().toISOString()
-    };
+    });
 
     if (shouldUseSupabasePrimarySync()) {
       await mirrorRecordsToSupabase('GAME_EDUKATIF_SKOR', [formattedScore], { forceEvenIfStandby: true, replaceSheet: false });
@@ -13171,27 +13217,32 @@ app.post("/api/penugasan/submit", async (req, res) => {
       }
 
       const recordId = String(submission.PengumpulanID || submission.id || `KUMPUL-${tugasId}-${nisn}`);
-      const rowToSave = {
+      const nilaiFinalNum = Number(submission.NilaiAkhir ?? submission.finalScore ?? submission.Nilai ?? 0);
+      const rowToSave = canonicalizeSheetRow('PENGUMPULAN_TUGAS', {
         PengumpulanID: recordId,
         TugasID: tugasId,
-        KodeSubTugas: kodeSubTugas || tugasId,
         JudulTugas: judul,
-        Mapel: mapel,
         SiswaID: siswaId || nisn,
         NISN: "'" + nisn,
         NamaSiswa: nama,
         Kelas: kelas,
+        Status: submission.Status || "SELESAI",
+        Nilai: nilaiFinalNum,
+        CatatanGuru: String(submission.CatatanGuru || submission.catatanGuru || ""),
+        FileUrl: String(submission.FileUrl || submission.fileUrl || ""),
+        WaktuKumpul: nowIso,
+        CreatedAt: submission.CreatedAt || nowIso,
+        KodeSubTugas: kodeSubTugas || tugasId,
+        Mapel: mapel,
         SkorObjektif: Number(submission.SkorObjektif ?? submission.objectivePoints ?? 0),
         SkorEsai: submission.SkorEsai !== undefined && submission.SkorEsai !== null ? Number(submission.SkorEsai) : "",
-        NilaiAkhir: Number(submission.NilaiAkhir ?? submission.finalScore ?? 0),
+        NilaiAkhir: nilaiFinalNum,
         StatusPenilaianEsai: submission.StatusPenilaianEsai || "TERDINILAI_AI",
         AlasanNilaiAi: submission.AlasanNilaiAi || "",
-        Status: submission.Status || "SELESAI",
         AnswersJSON: typeof submission.AnswersJSON === "string" ? submission.AnswersJSON : JSON.stringify(submission.answers || {}),
         WaktuMulai: submission.WaktuMulai || nowIso,
-        WaktuKumpul: nowIso,
         UpdatedAt: nowIso
-      };
+      });
 
       const nextSubs = [...existingSubs];
       if (existingIdx >= 0) nextSubs[existingIdx] = { ...nextSubs[existingIdx], ...rowToSave };
@@ -13957,6 +14008,100 @@ app.post("/api/supabase/sync-now", requireAdminAuth, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err?.message || "Gagal menjalankan sinkronisasi data ke Supabase."
+    });
+  }
+});
+
+async function canonicalizeAllSupabaseRecords(targetSheets?: string[]): Promise<{
+  scannedRows: number;
+  updatedRows: number;
+  touchedSheets: Record<string, { total: number; updated: number }>;
+}> {
+  const ready = await ensureSupabaseMirrorReady();
+  const pgPool = getSupabasePgPool();
+  if (!ready || !pgPool) {
+    throw new Error("Koneksi PostgreSQL Supabase belum siap untuk migrasi kanonik.");
+  }
+  const { config } = resolveSupabaseRuntimeConfig();
+  const safeSchema = sanitizeSafeSchemaName(config.schemaName);
+  const filterSheets = Array.isArray(targetSheets) && targetSheets.length > 0
+    ? targetSheets.map((s) => resolveCanonicalSheetName(s))
+    : null;
+
+  const { rows } = filterSheets
+    ? await pgPool.query(
+        `SELECT sheet_name, record_id, payload FROM "${safeSchema}"."erp_sheet_records" WHERE sheet_name = ANY($1::text[])`,
+        [filterSheets]
+      )
+    : await pgPool.query(
+        `SELECT sheet_name, record_id, payload FROM "${safeSchema}"."erp_sheet_records" WHERE sheet_name <> '__SHEET_META__'`
+      );
+
+  const updates: Array<{ sheetName: string; recordId: string; payload: string }> = [];
+  const touchedSheets: Record<string, { total: number; updated: number }> = {};
+
+  for (const r of rows) {
+    const sheetName = String(r.sheet_name || "");
+    const recordId = String(r.record_id || "");
+    if (!sheetName || !recordId || !getCanonicalSheetHeaders(sheetName)) continue;
+
+    if (!touchedSheets[sheetName]) touchedSheets[sheetName] = { total: 0, updated: 0 };
+    touchedSheets[sheetName].total += 1;
+
+    const origPayload = r.payload && typeof r.payload === "object" ? r.payload : {};
+    const canonPayload = canonicalizeSheetRow(sheetName, origPayload);
+    const origJson = JSON.stringify(origPayload);
+    const canonJson = JSON.stringify(canonPayload);
+
+    if (origJson !== canonJson) {
+      updates.push({ sheetName, recordId, payload: canonJson });
+      touchedSheets[sheetName].updated += 1;
+    }
+  }
+
+  const chunkSize = 500;
+  for (let i = 0; i < updates.length; i += chunkSize) {
+    const chunk = updates.slice(i, i + chunkSize);
+    await pgPool.query(
+      `UPDATE "${safeSchema}"."erp_sheet_records" AS t
+       SET payload = v.payload::jsonb, updated_at = NOW()
+       FROM (
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[]) AS u(sheet_name, record_id, payload)
+       ) AS v
+       WHERE t.sheet_name = v.sheet_name AND t.record_id = v.record_id`,
+      [
+        chunk.map((c) => c.sheetName),
+        chunk.map((c) => c.recordId),
+        chunk.map((c) => c.payload)
+      ]
+    );
+  }
+
+  // Kosongkan cache RAM supaya client langsung membaca payload kanonik terbaru
+  sheetDataCache.clear();
+  recentSheetUpdates.clear();
+  bulkSyncCache = null;
+
+  return {
+    scannedRows: rows.length,
+    updatedRows: updates.length,
+    touchedSheets
+  };
+}
+
+app.post("/api/supabase/canonicalize-records", requireAdminAuth, async (req, res) => {
+  try {
+    const sheets = Array.isArray(req.body?.sheets) ? req.body.sheets.map((s: any) => String(s || "").trim()).filter(Boolean) : undefined;
+    const summary = await canonicalizeAllSupabaseRecords(sheets);
+    return res.json({
+      success: true,
+      ...summary,
+      message: `Normalisasi kanonik selesai: ${summary.updatedRows} dari ${summary.scannedRows} baris dirapikan tanpa kehilangan data.`
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Gagal merapikan kolom kanonik pada Supabase."
     });
   }
 });

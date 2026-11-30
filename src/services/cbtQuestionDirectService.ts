@@ -313,33 +313,18 @@ async function saveQuestionViaGasProxy(
   const tipeVal = question?.TIPE || question?.tipe || question?.TipeSoal || 'PG';
   const bobotVal = question?.BOBOT !== undefined ? Number(question.BOBOT) : (question?.bobot || question?.Bobot || 5);
 
+  const linkImg = question?.GAMBAR_URL || question?.LinkGambar || question?.gambar || '';
   const recordData = {
-    // Exact Spreadsheet Headers from user image:
-    SOAL_ID: qId,
-    MAPEL_ID: question?.MAPEL_ID || bankPackage?.mapelId || bankId,
-    TIPE: tipeVal,
-    PERTANYAAN: question?.PERTANYAAN || question?.pertanyaan || question?.Pertanyaan || '',
-    GAMBAR_URL: question?.GAMBAR_URL || question?.LinkGambar || question?.gambar || '',
-    Options: optionsStr,
-    CorrectAnswer: correctStr,
-    IsRequired: question?.IsRequired !== undefined ? String(question.IsRequired).toUpperCase() : 'TRUE',
-    BOBOT: bobotVal,
-    MAPEL: question?.MAPEL || bankPackage?.mapel || bankPackage?.Mapel || '',
-    'tema Modul': question?.['tema Modul'] || bankPackage?.temaModul || '',
-    'sub Ke': question?.['sub Ke'] || bankPackage?.subKe || '1',
-    'kode Sub Tugas': question?.['kode Sub Tugas'] || bankPackage?.kodeSubTugas || '',
-    'topik Sub Tugas': question?.['topik Sub Tugas'] || bankPackage?.topikSubTugas || '',
-    KELAS: String(question?.KELAS || bankPackage?.kelas || bankPackage?.Kelas || ''),
-
-    // Backward-compatible aliases:
     DetailSoalID: qId,
     UjianID: question?.UjianID || bankId,
     BankSoalID: bankId,
-    MataPelajaran: bankPackage?.mapel || bankPackage?.Mapel || '',
-    Kelas: String(bankPackage?.kelas || bankPackage?.Kelas || ''),
+    MataPelajaran: String(question?.MAPEL || bankPackage?.mapel || bankPackage?.Mapel || ''),
+    Kelas: String(question?.KELAS || bankPackage?.kelas || bankPackage?.Kelas || ''),
     Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || 'Paket C',
-    NomorSoal: question?.id || question?.NomorSoal || 1,
+    NomorSoal: question?.id || question?.NomorSoal || question?.['sub Ke'] || 1,
     Pertanyaan: question?.PERTANYAAN || question?.pertanyaan || question?.Pertanyaan || '',
+    LinkGambar: linkImg,
+    GambarIlustrasiUrl: linkImg,
     TipeSoal: tipeVal,
     PilihanA: question?.opsi?.a || question?.PilihanA || '',
     PilihanB: question?.opsi?.b || question?.PilihanB || '',
@@ -349,7 +334,13 @@ async function saveQuestionViaGasProxy(
     KunciJawaban: correctStr,
     PembahasanRasional: question?.pembahasan || question?.PembahasanRasional || '',
     Bobot: bobotVal,
-    CreatedAt: question?.CreatedAt || new Date().toISOString()
+    CreatedAt: question?.CreatedAt || new Date().toISOString(),
+    UpdatedAt: new Date().toISOString(),
+    KodeSubTugas: question?.['kode Sub Tugas'] || bankPackage?.kodeSubTugas || '',
+    TemaModul: question?.['tema Modul'] || bankPackage?.temaModul || '',
+    TopikSubTugas: question?.['topik Sub Tugas'] || bankPackage?.topikSubTugas || '',
+    OptionsJSON: optionsStr,
+    IsRequired: question?.IsRequired !== undefined ? String(question.IsRequired).toUpperCase() : 'TRUE'
   };
 
   const payload: any = {
@@ -359,7 +350,7 @@ async function saveQuestionViaGasProxy(
   };
 
   if (action === 'UPDATE') {
-    payload.idKey = 'SOAL_ID';
+    payload.idKey = 'DetailSoalID';
     payload.idValue = qId;
   }
 
