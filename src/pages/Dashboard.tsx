@@ -53,8 +53,10 @@ export default function Dashboard() {
     setIsManualSyncing(true);
     setSyncFeedback({ type: 'info', text: 'Menghubungkan ke Google Spreadsheet utama...' });
     try {
-      const res = await syncCoreSpreadsheetData({ force: true });
-      autoSyncEngine.pullAndApplyAllSheets({ force: false, silent: true, lite: true }).catch(() => {});
+      const [res] = await Promise.all([
+        syncCoreSpreadsheetData({ force: true }),
+        autoSyncEngine.pullAndApplyAllSheets({ force: true, silent: true, lite: true })
+      ]);
       if (res.success) {
         setSyncFeedback({ type: 'success', text: `Sinkronisasi berhasil! ${res.counts.siswa} Siswa, ${res.counts.tagihan} Tagihan, ${res.counts.tabungan} Tabungan terdata.` });
         setTimeout(() => setSyncFeedback(null), 5000);

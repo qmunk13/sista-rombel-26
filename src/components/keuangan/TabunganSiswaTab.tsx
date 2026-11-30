@@ -222,7 +222,7 @@ export default function TabunganSiswaTab() {
     try {
       let remoteTabungan: any[] = [];
       const fastRes = await pullSpecificSheetFromGas('TABUNGAN', gasUrl);
-      if (fastRes.success && Array.isArray(fastRes.data)) {
+      if (fastRes.success && Array.isArray(fastRes.data) && fastRes.data.length > 0) {
         remoteTabungan = fastRes.data;
       } else {
         const res = await pullAllSheetsFromGas(gasUrl);

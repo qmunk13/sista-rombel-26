@@ -26,15 +26,6 @@ import {
 import { buildUnifiedBerkasSiswaRowsFromStudents } from '../lib/berkasRules';
 import { extractAnnualYearStatuses } from '../services/kenaikanKelasService';
 import { generateKenaikanKelasFromStudents } from '../services/kenaikanKelasService';
-import { canonicalizeSheetRows } from '../lib/sheetCanonicalizer';
-import {
-  extractQuestionKey,
-  extractQuestionOptions,
-  extractQuestionText,
-  extractQuestionType,
-  resolvePositiveQuestionNumber,
-  serializeQuestionKey
-} from '../utils/cbtQuestionUtils';
 
 export interface SyncPayloadResult {
   totalTables: number;
@@ -361,52 +352,23 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
 
   const teachers = storeTeachers && storeTeachers.length > 0 ? storeTeachers : db.get('teachers');
   dataMap['GURU'] = (teachers || []).map((t: any, idx: number) => ({
-    GuruID: formatTextSafe(t.GuruID || t.id || t.nip || `GURU-${idx + 1}`),
-    NIK: formatTextSafe(t.NIK || t.nik || ''),
-    NIP: formatTextSafe(t.NIP || t.nip || ''),
-    NUPTK: formatTextSafe(t.NUPTK || t.nuptk || ''),
-    Nama: t.Nama || t.nama || t.name || t.NamaLengkap || '',
-    Gelar: t.Gelar || t.gelar || '',
-    JenisKelamin: t.JenisKelamin || t.jenisKelamin || t.gender || '',
-    TempatLahir: t.TempatLahir || t.tempatLahir || '',
-    TanggalLahir: t.TanggalLahir || t.tanggalLahir || '',
-    Agama: t.Agama || t.agama || '',
-    Alamat: t.Alamat || t.alamat || '',
-    NoHP: formatTextSafe(t.NoHP || t.noHp || t.phone || t.telepon || ''),
-    Email: t.Email || t.email || '',
-    Jabatan: t.Jabatan || t.jabatan || '',
-    WaliKelas: t.WaliKelas || t.waliKelas || '',
-    StatusKepegawaian: t.StatusKepegawaian || t.statusKepegawaian || '',
-    Pendidikan: t.Pendidikan || t.pendidikan || '',
-    Jurusan: t.Jurusan || t.jurusan || '',
-    TMT: t.TMT || t.tmt || '',
-    Status: t.Status || t.status || 'Aktif',
-    Foto: t.Foto || t.foto || t.fotoUrl || '',
-    CreatedAt: t.CreatedAt || t.createdAt || nowIso,
-    UpdatedAt: t.UpdatedAt || t.updatedAt || nowIso
+    ...t,
+    id: formatTextSafe(t.id || t.nip || `GURU-${idx + 1}`),
+    nip: formatTextSafe(t.nip || t.NIP || ''),
+    nik: formatTextSafe(t.nik || t.NIK || ''),
+    phone: formatTextSafe(t.phone || t.noHp || t.telepon || '')
   }));
 
   // Auto-generate Ortu & Yatim jika belum ada
   const savedOrtu = db.get('orang_tua');
   if (savedOrtu.length > 0) {
     dataMap['ORANG_TUA'] = savedOrtu.map((o: any, idx: number) => ({
-      OrtuID: formatTextSafe(o.OrtuID || o.ortuId || o.id || `ORTU-${idx + 1}`),
+      ...o,
+      OrtuID: formatTextSafe(o.OrtuID || o.ortuId || `ORTU-${idx + 1}`),
       SiswaID: formatTextSafe(o.SiswaID || o.siswaId || `SISWA-${idx + 1}`),
-      NamaSiswa: o.NamaSiswa || o.namaSiswa || '',
       NISN: formatTextSafe(o.NISN || o.nisn),
-      Hubungan: o.Hubungan || o.hubungan || '',
-      Nama: o.Nama || o.nama || '',
       NIK: formatTextSafe(o.NIK || o.nik),
-      TempatLahir: o.TempatLahir || o.tempatLahir || '',
-      TanggalLahir: o.TanggalLahir || o.tanggalLahir || '',
-      Pendidikan: o.Pendidikan || o.pendidikan || '',
-      Pekerjaan: o.Pekerjaan || o.pekerjaan || '',
-      Penghasilan: o.Penghasilan || o.penghasilan || '',
-      NoHP: formatTextSafe(o.NoHP || o.noHp || o.phone),
-      Alamat: o.Alamat || o.alamat || '',
-      StatusHidup: o.StatusHidup || o.statusHidup || 'Masih Hidup',
-      CreatedAt: o.CreatedAt || o.createdAt || nowIso,
-      UpdatedAt: o.UpdatedAt || o.updatedAt || nowIso
+      NoHP: formatTextSafe(o.NoHP || o.noHp || o.phone)
     }));
   } else {
     dataMap['ORANG_TUA'] = [];
@@ -1108,95 +1070,16 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   // Alias untuk kompatibilitas nama sheet ganda pada spreadsheet pengguna
   dataMap['CBT_UJIAN'] = dataMap['UJIAN'];
   dataMap['CBT_TOKEN'] = dataMap['TOKEN'];
-  dataMap['JADWAL_UJIAN'] = dataMap['UJIAN'].map((u: any) => ({
-    JadwalUjianID: u.UjianID,
-    UjianID: u.UjianID,
-    NamaUjian: u.NamaUjian,
-    Mapel: u.Mapel,
-    Kelas: u.Kelas,
-    Tanggal: u.Tanggal,
-    JamMulai: u.JamMulai,
-    JamSelesai: u.JamSelesai,
-    Ruang: u.Ruang || 'Ruang CBT',
-    Proktor: u.Proktor,
-    Token: u.Token,
-    Status: u.Status,
-    CreatedAt: u.CreatedAt,
-    NamaKelas: u.Kelas,
-    NamaMapel: u.Mapel,
-    BankSoalID: u.BankSoalID,
-    JenisUjian: u.JenisUjian,
-    Durasi: u.Durasi,
-    Peserta: u.Peserta,
-    JumlahSoal: u.JumlahSoal,
-    AcakSoal: u.AcakSoal,
-    AcakOpsi: u.AcakOpsi,
-    TampilkanNilai: u.TampilkanNilai,
-    NilaiRataRata: u.NilaiRataRata,
-    UpdatedAt: u.UpdatedAt
-  }));
+  dataMap['JADWAL_UJIAN'] = dataMap['UJIAN'];
 
-  // SOAL (Ekstraksi & penggabungan butir soal murni non-dummy dari Bank Soal dan tabel soal)
+  // SOAL (Ekstraksi butir soal murni non-dummy dari Bank Soal atau tabel soal tersendiri)
   const rawSoal = (db.get('cbt_exam_questions') as any[]) || (db.get('soal') as any[]) || [];
   const soalMap = new Map<string, any>();
 
-  // Kelompokkan rawSoal per BankSoalID terlebih dahulu agar dapat melengkapi SoalJSON yang parsial
-  const rawSoalByBank = new Map<string, any[]>();
-  if (Array.isArray(rawSoal) && rawSoal.length > 0) {
-    rawSoal.forEach((s: any) => {
-      if (!s || isDummyQuestion(s)) return;
-      const bId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || '').trim();
-      if (!bId) return;
-      if (!rawSoalByBank.has(bId)) rawSoalByBank.set(bId, []);
-      rawSoalByBank.get(bId)!.push(s);
-    });
-  }
-
-  const pushQuestionToMap = (s: any, bankId: string, bIdxOrQIdx: number, bankMeta?: any) => {
-    const qText = extractQuestionText(s);
-    if (!qText) return;
-    const nomor = resolvePositiveQuestionNumber(s, bIdxOrQIdx);
-    const dedupeKey = `${bankId}-${nomor}`;
-    const rawDetail = String(s.DetailSoalID || s.SOAL_ID || '').trim();
-    const canonicalId = rawDetail && !/-nan$/i.test(rawDetail) && rawDetail.startsWith('SOAL-') ? rawDetail : `SOAL-${bankId}-${nomor}`;
-
-    const existing = soalMap.get(dedupeKey);
-    const { parsedOptions, opsiObj } = extractQuestionOptions(s);
-    const keyStr = serializeQuestionKey(extractQuestionKey(s)) || existing?.KunciJawaban || '';
-    const mapelName = bankMeta?.mapel || bankMeta?.Mapel || s.MataPelajaran || s['Mata Pelajaran'] || s.mataPelajaran || s.Mapel || s.mapel || existing?.MataPelajaran || 'Mata Pelajaran';
-    const kelasName = String(bankMeta?.kelas || bankMeta?.Kelas || s.Kelas || s.kelas || existing?.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
-    const jenjangName = bankMeta?.jenjang || bankMeta?.Jenjang || s.Jenjang || s.jenjang || existing?.Jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
-    const tipeStr = extractQuestionType(s) || existing?.TipeSoal || 'Pilihan Ganda';
-    const optsJson = parsedOptions.length > 0 ? JSON.stringify(parsedOptions) : (existing?.OptionsJSON || '[]');
-
-    soalMap.set(dedupeKey, {
-      DetailSoalID: canonicalId,
-      UjianID: bankMeta?.ujianId || s.UjianID || s.ujianId || existing?.UjianID || bankId,
-      BankSoalID: bankId,
-      MataPelajaran: mapelName,
-      Kelas: kelasName,
-      Jenjang: jenjangName,
-      NomorSoal: nomor,
-      Pertanyaan: existing?.Pertanyaan && existing.Pertanyaan.length > qText.length ? existing.Pertanyaan : qText,
-      TipeSoal: tipeStr === 'Pilihan Ganda' && existing?.TipeSoal && existing.TipeSoal !== 'Pilihan Ganda' ? existing.TipeSoal : tipeStr,
-      PilihanA: opsiObj.a || existing?.PilihanA || '',
-      PilihanB: opsiObj.b || existing?.PilihanB || '',
-      PilihanC: opsiObj.c || existing?.PilihanC || '',
-      PilihanD: opsiObj.d || existing?.PilihanD || '',
-      PilihanE: opsiObj.e || existing?.PilihanE || '',
-      OptionsJSON: optsJson,
-      KunciJawaban: keyStr,
-      PembahasanRasional: s.pembahasan || s.Pembahasan || s.PembahasanRasional || existing?.PembahasanRasional || '',
-      ContohJawaban: s.contohJawabanIdeal || s.ContohJawaban || existing?.ContohJawaban || '',
-      Bobot: Number(s.bobot || s.Bobot || s.BOBOT || existing?.Bobot || 5),
-      CreatedAt: bankMeta?.updatedAt || s.CreatedAt || s.createdAt || existing?.CreatedAt || new Date().toISOString()
-    });
-  };
-
-  // 1. Ambil dari butir soal bank_soal + gabungkan dengan butir dari rawSoal jika BankSoal.SoalJSON parsial
+  // 1. Ambil dari butir soal bank_soal (hanya butir soal asli non-dummy)
   if (Array.isArray(bankSoalList) && bankSoalList.length > 0) {
     bankSoalList.forEach((bnk: any, bIdx: number) => {
-      const bankId = String(bnk.id || bnk.BankSoalID || `BNK-${bIdx + 1}`).trim();
+      const bankId = bnk.id || bnk.BankSoalID || `BNK-${bIdx + 1}`;
       let soalList: any[] = [];
 
       if (Array.isArray(bnk.soalList) && bnk.soalList.length > 0) {
@@ -1209,24 +1092,87 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
         }
       }
 
-      soalList = (soalList || []).filter(s => !isDummyQuestion(s));
-      const matchingRaw = rawSoalByBank.get(bankId) || [];
-      matchingRaw.forEach((s: any, sIdx: number) => pushQuestionToMap(s, bankId, sIdx, bnk));
-      soalList.forEach((s: any, sIdx: number) => pushQuestionToMap(s, bankId, sIdx, bnk));
+      // Buang soal dummy
+      soalList = soalList.filter(s => !isDummyQuestion(s));
+
+      soalList.forEach((s: any, sIdx: number) => {
+        const nomor = Number(s.id || s.NomorSoal || s.nomor || sIdx + 1);
+        const dedupeKey = `${bankId}-${nomor}`;
+        const canonicalId = `SOAL-${bankId}-${nomor}`;
+
+        const mapelName = bnk.mapel || bnk.Mapel || s.mapel || s.Mapel || 'Mata Pelajaran';
+        const kelasName = String(bnk.kelas || bnk.Kelas || s.kelas || s.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
+        const jenjangName = bnk.jenjang || bnk.Jenjang || s.jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
+
+        soalMap.set(dedupeKey, {
+          DetailSoalID: canonicalId,
+          UjianID: bnk.ujianId || bankId,
+          BankSoalID: bankId,
+          MataPelajaran: mapelName,
+          Kelas: kelasName,
+          Jenjang: jenjangName,
+          NomorSoal: nomor,
+          Pertanyaan: s.pertanyaan || s.Pertanyaan || s.soal || '-',
+          TipeSoal: s.tipe || s.TipeSoal || 'Pilihan Ganda',
+          PilihanA: s.opsi?.a || s.a || s.opsiA || s.pilihanA || s.PilihanA || '',
+          PilihanB: s.opsi?.b || s.b || s.opsiB || s.pilihanB || s.PilihanB || '',
+          PilihanC: s.opsi?.c || s.c || s.opsiC || s.pilihanC || s.PilihanC || '',
+          PilihanD: s.opsi?.d || s.d || s.opsiD || s.pilihanD || s.PilihanD || '',
+          PilihanE: s.opsi?.e || s.e || s.opsiE || s.pilihanE || s.PilihanE || '',
+          KunciJawaban: String(s.kunci || s.kunciJawaban || s.KunciJawaban || 'a').toLowerCase(),
+          PembahasanRasional: s.pembahasan || s.Pembahasan || s.PembahasanRasional || '',
+          Bobot: Number(s.bobot || s.Bobot || 5),
+          CreatedAt: bnk.updatedAt || new Date().toISOString()
+        });
+      });
     });
   }
 
-  // 2. Tambahkan soal mandiri untuk bank yang belum terdaftar di bankSoalList
+  // 2. Gabungkan dengan rawSoal non-dummy HANYA untuk soal mandiri yang paket bank-nya belum terdaftar
+  // (Jika bankId sudah terdaftar di bankSoalList, maka bankSoalList adalah otoritas tunggal untuk butir soal paket tersebut)
   const knownBankIds = new Set(
     (bankSoalList || []).map((bnk: any) => String(bnk.id || bnk.BankSoalID || '').trim()).filter(Boolean)
   );
 
   if (Array.isArray(rawSoal) && rawSoal.length > 0) {
     rawSoal.forEach((s: any, idx: number) => {
-      if (!s || isDummyQuestion(s)) return;
+      if (isDummyQuestion(s)) return;
       const bankId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || `BNK-${idx + 1}`).trim();
-      if (knownBankIds.has(bankId)) return;
-      pushQuestionToMap(s, bankId, idx);
+      
+      // Proteksi krusial: Jika paket bank soal sudah ada di bankSoalList, jangan pulihkan kembali butir soal yang telah dihapus
+      if (knownBankIds.has(bankId)) {
+        return;
+      }
+
+      const nomor = Number(s.NomorSoal || s.nomor || s.id || idx + 1);
+      const dedupeKey = `${bankId}-${nomor}`;
+      const canonicalId = `SOAL-${bankId}-${nomor}`;
+
+      const existing = soalMap.get(dedupeKey);
+      const mapelName = s.MataPelajaran || s['Mata Pelajaran'] || s.mataPelajaran || s.Mapel || s.mapel || existing?.MataPelajaran || 'Mata Pelajaran';
+      const kelasName = String(s.Kelas || s.kelas || existing?.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
+      const jenjangName = s.Jenjang || s.jenjang || existing?.Jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
+
+      soalMap.set(dedupeKey, {
+        DetailSoalID: canonicalId,
+        UjianID: s.UjianID || s.ujianId || existing?.UjianID || bankId,
+        BankSoalID: bankId,
+        MataPelajaran: mapelName,
+        Kelas: kelasName,
+        Jenjang: jenjangName,
+        NomorSoal: nomor,
+        Pertanyaan: s.Pertanyaan || s.pertanyaan || s.soal || existing?.Pertanyaan || '-',
+        TipeSoal: s.TipeSoal || s.tipe || existing?.TipeSoal || 'Pilihan Ganda',
+        PilihanA: s.PilihanA || s.opsiA || s.opsi?.a || s.a || existing?.PilihanA || '',
+        PilihanB: s.PilihanB || s.opsiB || s.opsi?.b || s.b || existing?.PilihanB || '',
+        PilihanC: s.PilihanC || s.opsiC || s.opsi?.c || s.c || existing?.PilihanC || '',
+        PilihanD: s.PilihanD || s.opsiD || s.opsi?.d || s.d || existing?.PilihanD || '',
+        PilihanE: s.PilihanE || s.opsiE || s.opsi?.e || s.e || existing?.PilihanE || '',
+        KunciJawaban: String(s.KunciJawaban || s.kunci || s.kunciJawaban || existing?.KunciJawaban || 'a').toLowerCase(),
+        PembahasanRasional: s.PembahasanRasional || s.Pembahasan || s.pembahasan || existing?.PembahasanRasional || '',
+        Bobot: Number(s.Bobot || s.bobot || existing?.Bobot || 5),
+        CreatedAt: s.CreatedAt || s.createdAt || new Date().toISOString()
+      });
     });
   }
 
@@ -1439,18 +1385,20 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   // CBT Rapor Pendidikan (Asesmen Nasional, Mutu & Dimensi Kemdikbud)
   const rawRaporPendidikan = db.get('rapor_pendidikan_list') || [];
   dataMap['RAPOR_PENDIDIKAN'] = (Array.isArray(rawRaporPendidikan) ? rawRaporPendidikan : []).map((d: any, idx: number) => ({
-    RaporMutuID: d.RaporMutuID || d.DimensiID || d.id || `DIM-${idx + 1}`,
-    Tahun: d.Tahun || d.tahun || '2026/2027',
-    Jenjang: d.Jenjang || d.jenjang || 'Semua Jenjang',
-    KodeIndikator: d.KodeIndikator || d.Kode || d.kode || 'A.1',
-    NamaIndikator: d.NamaIndikator || d.NamaDimensi || d.nama || 'Dimensi Mutu',
-    SkorCapaian: Number(d.SkorCapaian ?? d.Skor ?? d.skor ?? 0),
-    LabelCapaian: d.LabelCapaian || d.Kategori || d.kategori || 'Cakap',
-    Kategori: d.Kategori || d.kategori || 'Mutu Pendidikan',
-    SkorTahunLalu: Number(d.SkorTahunLalu ?? d.nasionalAvg ?? 0),
-    DeltaPerubahan: Number(d.DeltaPerubahan ?? d.Delta ?? d.delta ?? 0),
-    RekomendasiPBD: d.RekomendasiPBD || d.RekomendasiBenahi || d.rekomendasiBenahi || '',
-    UpdatedAt: d.UpdatedAt || new Date().toISOString()
+    DimensiID: d.id || `DIM-${idx + 1}`,
+    Tahun: d.tahun || '2026/2027',
+    Kode: d.kode || 'A.1',
+    NamaDimensi: d.nama || 'Dimensi Mutu',
+    Skor: Number(d.skor) || 0,
+    Delta: Number(d.delta) || 0,
+    Kategori: d.kategori || 'Cakap',
+    Warna: d.color || 'emerald',
+    Deskripsi: d.deskripsi || '',
+    RataNasional: Number(d.nasionalAvg) || 0,
+    RataKabupaten: Number(d.kabupatenAvg) || 0,
+    IndikatorJSON: JSON.stringify(d.indikatorList || []),
+    RekomendasiBenahi: d.rekomendasiBenahi || '',
+    UpdatedAt: new Date().toISOString()
   }));
 
   // 6. SPMB & PENDAFTARAN
@@ -1661,24 +1609,12 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
     Status: t.Status || t.status || 'Aktif Mengumpulkan',
     NilaiRataRata: Number(t.NilaiRataRata || t.avg || 0),
     CreatedAt: formatTextSafe(t.CreatedAt || t.createdAt || new Date().toISOString().slice(0, 10)),
-    UpdatedAt: formatTextSafe(t.UpdatedAt || t.updatedAt || new Date().toISOString().slice(0, 10)),
-    TanggalMulai: t.TanggalMulai || t.tanggalMulai || '',
-    PublishStatus: t.PublishStatus || t.publishStatus || 'PUBLISHED',
-    ShowScoreToStudent: t.ShowScoreToStudent !== undefined ? String(t.ShowScoreToStudent) : 'TRUE',
-    SilabusID: t.SilabusID || t.silabusId || '',
-    KodeSubTugas: t.KodeSubTugas || t.kodeSubTugas || '',
-    TemaModul: t.TemaModul || t.temaModul || '',
-    TopikSubTugas: t.TopikSubTugas || t.topikSubTugas || '',
-    Semester: t.Semester || t.semester || activeSemStr || 'Ganjil',
-    FileUrl: t.FileUrl || t.fileUrl || '',
-    FileName: t.FileName || t.fileName || '',
-    JumlahSoal: Number(t.JumlahSoal || t.jumlahSoal || 0)
+    UpdatedAt: formatTextSafe(t.UpdatedAt || t.updatedAt || new Date().toISOString().slice(0, 10))
   }));
 
   const savedSubs = db.get('hasil_tugas_kbm') || db.get('assignment_submissions') || [];
   dataMap['PENGUMPULAN_TUGAS'] = (Array.isArray(savedSubs) ? savedSubs : []).map((p: any, idx: number) => {
     const parentTask = (Array.isArray(savedTugas) ? savedTugas : []).find((t: any) => (t.id || t.TugasID) === (p.tugasId || p.TugasID));
-    const nilaiNum = p.Nilai !== undefined && p.Nilai !== '' && p.Nilai !== null ? Number(p.Nilai) : (p.nilai !== undefined && p.nilai !== '' && p.nilai !== null ? Number(p.nilai) : (p.NilaiAkhir !== undefined && p.NilaiAkhir !== '' ? Number(p.NilaiAkhir) : ''));
     return {
       PengumpulanID: formatTextSafe(p.PengumpulanID || p.id || `PST-${p.tugasId || p.TugasID || 'TGS'}-${p.studentId || p.SiswaID || idx + 1}`),
       TugasID: formatTextSafe(p.TugasID || p.tugasId || ''),
@@ -1688,21 +1624,11 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
       NamaSiswa: p.NamaSiswa || p.studentName || p.name || 'Siswa',
       Kelas: p.Kelas || p.kelas || '',
       Status: p.Status || p.status || 'Belum Mengumpulkan',
-      Nilai: nilaiNum,
+      Nilai: p.Nilai !== undefined && p.Nilai !== '' && p.Nilai !== null ? Number(p.Nilai) : (p.nilai !== undefined && p.nilai !== '' && p.nilai !== null ? Number(p.nilai) : ''),
       CatatanGuru: p.CatatanGuru || p.catatanGuru || '',
       FileUrl: p.FileUrl || p.fileUrl || '',
       WaktuKumpul: formatTextSafe(p.WaktuKumpul || p.submittedAt || ''),
-      CreatedAt: formatTextSafe(p.CreatedAt || p.createdAt || new Date().toISOString().slice(0, 10)),
-      KodeSubTugas: p.KodeSubTugas || p.kodeSubTugas || '',
-      Mapel: p.Mapel || p.mapel || parentTask?.mapel || parentTask?.Mapel || '',
-      SkorObjektif: p.SkorObjektif ?? '',
-      SkorEsai: p.SkorEsai ?? '',
-      NilaiAkhir: p.NilaiAkhir !== undefined && p.NilaiAkhir !== '' ? Number(p.NilaiAkhir) : nilaiNum,
-      StatusPenilaianEsai: p.StatusPenilaianEsai || '',
-      AlasanNilaiAi: p.AlasanNilaiAi || '',
-      AnswersJSON: p.AnswersJSON || '',
-      WaktuMulai: p.WaktuMulai || '',
-      UpdatedAt: p.UpdatedAt || ''
+      CreatedAt: formatTextSafe(p.CreatedAt || p.createdAt || new Date().toISOString().slice(0, 10))
     };
   });
 
@@ -1716,30 +1642,28 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   const rawBerita = db.get('berita') || db.get('web_news') || [];
   const combinedMading = rawMading.length > 0 ? rawMading : rawBerita;
   dataMap['MADING_BERITA'] = (Array.isArray(combinedMading) ? combinedMading : []).map((m: any, idx: number) => ({
-    IDMading: formatTextSafe(m.IDMading || m.BeritaID || m.id || `BRT-${String(idx + 1).padStart(4, '0')}`),
-    Judul: m.Judul || m.judul || 'Informasi Rombel',
-    Kategori: m.Kategori || m.kategori || 'Pengumuman',
-    Konten: m.Konten || m.konten || m.isi || m.Isi || m.ringkasan || m.Ringkasan || '',
-    Penulis: m.Penulis || m.penulis || 'Admin Rombel',
-    PeranPenulis: m.PeranPenulis || m.peranPenulis || 'Admin',
-    TanggalPublikasi: formatTextSafe(m.TanggalPublikasi || m.tanggalPublikasi || m.tanggal || m.Tanggal || new Date().toISOString().slice(0, 10)),
-    Status: m.Status || m.status || 'Published',
-    Prioritas: m.Prioritas || m.prioritas || (m.pin || m.isPinned ? 'Penting' : 'Normal'),
-    TargetAudiens: m.TargetAudiens || m.targetAudiens || 'Semua',
-    GambarUrl: m.GambarUrl || m.gambarUrl || m.imageUrl || '',
-    LampiranUrl: m.LampiranUrl || m.lampiranUrl || '',
-    CreatedAt: formatTextSafe(m.CreatedAt || m.createdAt || new Date().toISOString().slice(0, 10))
+    id: formatTextSafe(m.id || m.BeritaID || `BRT-${String(idx + 1).padStart(4, '0')}`),
+    judul: m.judul || m.Judul || 'Informasi Rombel',
+    kategori: m.kategori || m.Kategori || 'Pengumuman',
+    ringkasan: m.ringkasan || m.Ringkasan || '',
+    isi: m.isi || m.konten || m.Isi || '',
+    penulis: m.penulis || m.Penulis || 'Admin Rombel',
+    tanggal: formatTextSafe(m.tanggal || m.Tanggal || new Date().toISOString().slice(0, 10)),
+    status: m.status || m.Status || 'Published',
+    views: Number(m.views || m.Views || 0),
+    likes: Number(m.likes || m.Likes || 0),
+    pin: Boolean(m.pin || m.isPinned || false)
   }));
 
   const savedYatim = db.get('yatim_piatu');
   if (savedYatim.length > 0) {
-    dataMap['YATIM_PIATU'] = savedYatim.map((y: any, idx: number) => canonicalizeSheetRows('YATIM_PIATU', [{
+    dataMap['YATIM_PIATU'] = savedYatim.map((y: any, idx: number) => ({
       ...y,
-      YatimID: formatTextSafe(y.YatimID || y.yatimId || y.id || `YTM-${idx + 1}`),
-      NoPDKT: formatTextSafe(y.NoPDKT || y.noPdkt || y.nopdkt || y.nis || y.id),
+      YatimID: formatTextSafe(y.YatimID || y.yatimId || `YTM-${idx + 1}`),
+      NoPDKT: formatTextSafe(y.NoPDKT || y.noPdkt || y.nis || y.id),
       NISN: formatTextSafe(y.NISN || y.nisn),
       NoHPWali: formatTextSafe(y.NoHPWali || y.noHpWali || y.noHp)
-    }])[0]);
+    }));
   } else {
     dataMap['YATIM_PIATU'] = students
       .filter((s: any) => {
@@ -1972,13 +1896,6 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
   dataMap['KOKURIKULER'] = db.get('kokurikuler') || [];
   dataMap['SURAT_PENGAJUAN'] = db.get('surat_pengajuan') || [];
   dataMap['TEMPLATE_SURAT'] = db.get('template_surat') || [];
-
-  // Enforce official canonical column structure on every table while preserving leading apostrophes & year columns
-  for (const tblName of Object.keys(dataMap)) {
-    if (Array.isArray(dataMap[tblName]) && dataMap[tblName].length > 0) {
-      dataMap[tblName] = canonicalizeSheetRows(tblName, dataMap[tblName]);
-    }
-  }
 
   return dataMap;
 }

@@ -12,6 +12,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { setActiveRole } from '../lib/permissions';
 import { recordUserSession } from '../lib/auditLogger';
 import { AuthService } from '../services/authService';
+import { syncCoreSpreadsheetData } from '../utils/coreDataSync';
 import { requestAdminToken } from '../lib/adminSession';
 
 interface LoginProps {
@@ -35,6 +36,7 @@ export default function Login({ onOpenPublicPortal }: LoginProps) {
   // Sinkronisasi data akun sheet USERS di latar belakang
   useEffect(() => {
     AuthService.fetchUsersFromSpreadsheet(settings?.spreadsheetId, true).catch(() => {});
+    syncCoreSpreadsheetData().catch(() => {});
   }, [settings?.spreadsheetId]);
 
   const handleLogin = async (e: React.FormEvent) => {

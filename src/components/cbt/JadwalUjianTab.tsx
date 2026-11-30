@@ -14,7 +14,7 @@ import { buildLockedExamToken } from '../../utils/cbtTokenHelper';
 import { syncStsToAllSystems, deduplicateUjianSessions, purgeAllExamSchedulesPermanently } from '../../utils/cbtScheduleSync';
 import { recordDeletedUjianIds, clearDeletedUjianIds, isUjianRowDeleted, expandUjianAliasKeys } from '../../services/cbtQuestionDirectService';
 import { autoSyncEngine } from '../../data/autoSyncEngine';
-import { pullSpecificSheetFromGas, pullSpecificSheetsBatch } from '../../utils/gasSync';
+import { pullSpecificSheetFromGas } from '../../utils/gasSync';
 import { pullCbtDataFromGoogleSheets, syncAndLinkAllSessionsAndBankSoal } from '../../utils/cbtGoogleSheetService';
 import { JENIS_UJIAN_LIST, getJenisUjianBadge } from '../../utils/cbtExamTypes';
 import { 
@@ -29,7 +29,6 @@ import {
 } from '../../data/soalGenerator';
 import Swal from 'sweetalert2';
 import { normalizeSemesterLabel } from '../../services/aiPenugasanService';
-import { extractQuestionKey, extractQuestionOptions, extractQuestionText, extractQuestionType, serializeQuestionKey } from '../../utils/cbtQuestionUtils';
 
 function getLoggedInTeacherName(fallback?: string): string {
   try {
@@ -633,24 +632,20 @@ export default function JadwalUjianTab({
         return;
       }
 
-      let res: { success: boolean; data?: any[]; message?: string } = { success: false, data: [] };
+      let res = await pullSpecificSheetFromGas('UJIAN', undefined, { force: true });
       let activeSheetSource = 'UJIAN';
-      const batchRes = await pullSpecificSheetsBatch(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN'], { force: !silent });
-      if (batchRes.success && batchRes.data) {
-        if (Array.isArray(batchRes.data.UJIAN) && batchRes.data.UJIAN.length > 0) {
-          res = { success: true, data: batchRes.data.UJIAN };
-          activeSheetSource = 'UJIAN';
-        } else if (Array.isArray(batchRes.data.CBT_UJIAN) && batchRes.data.CBT_UJIAN.length > 0) {
-          res = { success: true, data: batchRes.data.CBT_UJIAN };
+      if (!res.success || !Array.isArray(res.data) || res.data.length === 0) {
+        const resAlt = await pullSpecificSheetFromGas('CBT_UJIAN', undefined, { force: true });
+        if (resAlt.success && Array.isArray(resAlt.data) && resAlt.data.length > 0) {
+          res = resAlt;
           activeSheetSource = 'CBT_UJIAN';
-        } else if (Array.isArray(batchRes.data.JADWAL_UJIAN) && batchRes.data.JADWAL_UJIAN.length > 0) {
-          res = { success: true, data: batchRes.data.JADWAL_UJIAN };
-          activeSheetSource = 'JADWAL_UJIAN';
         } else {
-          res = { success: true, data: [] };
+          const resJadwalUjian = await pullSpecificSheetFromGas('JADWAL_UJIAN', undefined, { force: true });
+          if (resJadwalUjian.success && Array.isArray(resJadwalUjian.data) && resJadwalUjian.data.length > 0) {
+            res = resJadwalUjian;
+            activeSheetSource = 'JADWAL_UJIAN';
+          }
         }
-      } else {
-        res = await pullSpecificSheetFromGas('UJIAN', undefined, { force: !silent });
       }
       const fetchedRows = (res.success && Array.isArray(res.data)) ? res.data : [];
       const rawRows = isManuallyWiped ? [] : fetchedRows.filter((r: any) => !isUjianRowDeleted(r));
@@ -790,31 +785,27 @@ export default function JadwalUjianTab({
       (s.ujianId === modalSession.id || s.UjianID === modalSession.id)
     );
     if (filtered.length > 0) {
-      return filtered
-        .filter((s: any) => Boolean(extractQuestionText(s)))
-        .map((s: any, idx: number) => {
-          const rawGambar = (s.gambar || s.Gambar || s.GambarIlustrasiUrl || s.gambarUrl || s.imageUrl || s.LinkGambar || s['Link Gambar'] || '').trim();
-          const { opsiObj } = extractQuestionOptions(s);
-          const kunciStr = serializeQuestionKey(extractQuestionKey(s));
-          return {
-            id: s.NomorSoal || s.nomorSoal || idx + 1,
-            nomorSoal: s.NomorSoal || s.nomorSoal || idx + 1,
-            pertanyaan: extractQuestionText(s),
-            opsi: {
-              a: opsiObj.a,
-              b: opsiObj.b,
-              c: opsiObj.c,
-              d: opsiObj.d,
-              ...(opsiObj.e ? { e: opsiObj.e } : {})
-            },
-            kunci: (kunciStr.length <= 2 ? kunciStr.toLowerCase() : kunciStr) as any,
-            bobot: Number(s.bobot || s.Bobot || s.BOBOT || 5),
-            pembahasan: s.pembahasan || s.PembahasanRasional || '',
-            tipe: extractQuestionType(s) || 'Pilihan Ganda',
-            gambar: rawGambar || undefined,
-            LinkGambar: rawGambar || undefined
-          };
-        });
+      return filtered.map((s: any, idx: number) => {
+        const rawGambar = (s.gambar || s.Gambar || s.gambarUrl || s.imageUrl || s.LinkGambar || s['Link Gambar'] || '').trim();
+        return {
+          id: s.nomorSoal || idx + 1,
+          nomorSoal: s.nomorSoal || idx + 1,
+          pertanyaan: s.pertanyaan || s.Pertanyaan || '',
+          opsi: {
+            a: s.opsiA || s.PilihanA || s.opsi?.a || '',
+            b: s.opsiB || s.PilihanB || s.opsi?.b || '',
+            c: s.opsiC || s.PilihanC || s.opsi?.c || '',
+            d: s.opsiD || s.PilihanD || s.opsi?.d || '',
+            ...(s.opsiE || s.PilihanE || s.opsi?.e ? { e: s.opsiE || s.PilihanE || s.opsi?.e } : {})
+          },
+          kunci: String(s.kunci || s.KunciJawaban || 'a').toLowerCase() as any,
+          bobot: Number(s.bobot || s.Bobot || 5),
+          pembahasan: s.pembahasan || s.PembahasanRasional || '',
+          tipe: s.tipe || 'Pilihan Ganda',
+          gambar: rawGambar || undefined,
+          LinkGambar: rawGambar || undefined
+        };
+      });
     }
     return [];
   };
@@ -905,7 +896,7 @@ export default function JadwalUjianTab({
     }
 
     // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on save question:', err);
     });
 
@@ -984,7 +975,7 @@ Kunci: A</pre>
     setBulkPasteText('');
 
     // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on bulk save questions:', err);
     });
 
@@ -1037,7 +1028,7 @@ Kunci: A</pre>
       }
 
       // Langsung simpan & kirim ke Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN)
-      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
         console.warn('AutoSync push error on excel question upload:', err);
       });
 
@@ -1113,7 +1104,7 @@ Kunci: A</pre>
     }
 
     // Langsung update Google Spreadsheet (Sheet SOAL, BANK_SOAL, UJIAN) dengan aman
-    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on delete question:', err);
     });
 
@@ -1129,18 +1120,17 @@ Kunci: A</pre>
 
   // Muat Soal ke Form Manual untuk Diedit
   const handleEditQuestionInSession = (q: any, qIndex: number) => {
-    const { opsiObj } = extractQuestionOptions(q);
-    const rawGambar = (q.gambar || q.Gambar || q.GambarIlustrasiUrl || q.gambarUrl || q.imageUrl || q.LinkGambar || q['Link Gambar'] || '').trim();
-    const rawKunci = serializeQuestionKey(extractQuestionKey(q));
+    const opsiObj = q.opsi || {};
+    const rawGambar = (q.gambar || q.Gambar || q.gambarUrl || q.imageUrl || q.LinkGambar || q['Link Gambar'] || '').trim();
     setManualQuestionForm({
-      pertanyaan: extractQuestionText(q),
-      opsiA: opsiObj.a || (typeof q.opsi === 'object' && q.opsi?.['0']?.text) || '',
-      opsiB: opsiObj.b || (typeof q.opsi === 'object' && q.opsi?.['1']?.text) || '',
-      opsiC: opsiObj.c || (typeof q.opsi === 'object' && q.opsi?.['2']?.text) || '',
-      opsiD: opsiObj.d || (typeof q.opsi === 'object' && q.opsi?.['3']?.text) || '',
-      opsiE: opsiObj.e || (typeof q.opsi === 'object' && q.opsi?.['4']?.text) || '',
-      kunci: rawKunci ? (rawKunci.length <= 2 ? rawKunci.toLowerCase() : rawKunci) : '',
-      pembahasan: q.pembahasan || q.PembahasanRasional || '',
+      pertanyaan: q.pertanyaan || '',
+      opsiA: opsiObj.a || (typeof opsiObj === 'object' && opsiObj['0']?.text) || '',
+      opsiB: opsiObj.b || (typeof opsiObj === 'object' && opsiObj['1']?.text) || '',
+      opsiC: opsiObj.c || (typeof opsiObj === 'object' && opsiObj['2']?.text) || '',
+      opsiD: opsiObj.d || (typeof opsiObj === 'object' && opsiObj['3']?.text) || '',
+      opsiE: opsiObj.e || (typeof opsiObj === 'object' && opsiObj['4']?.text) || '',
+      kunci: String(q.kunci || 'a').toLowerCase(),
+      pembahasan: q.pembahasan || '',
       gambar: rawGambar,
       editingIndex: qIndex
     });
@@ -1162,7 +1152,7 @@ Kunci: A</pre>
       }
 
       // Langsung sinkron ke Google Spreadsheet
-      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+      autoSyncEngine.pushSpecificTables(['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
         console.warn('AutoSync push error on link bank soal:', err);
       });
 
@@ -1366,9 +1356,9 @@ Kunci: A</pre>
       }
     }
 
-    // Selaraskan jadwal ke seluruh sistem & langsung kirim ke Google Spreadsheet (Sheet UJIAN, CBT_UJIAN, JADWAL_UJIAN, TOKEN)
+    // Selaraskan jadwal ke seluruh sistem & langsung kirim ke Google Spreadsheet (Sheet UJIAN, CBT_UJIAN, JADWAL_UJIAN, TOKEN, JADWAL)
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on save edit:', err);
     });
 
@@ -1425,7 +1415,7 @@ Kunci: A</pre>
     setUjianList(updated);
     onSaveDb(updated);
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on batch reschedule:', err);
     });
 
@@ -1555,7 +1545,7 @@ Kunci: A</pre>
     onSaveDb(updated);
 
     syncStsToAllSystems(updated);
-    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN']).catch(err => {
+    autoSyncEngine.pushSpecificTables(['UJIAN', 'CBT_UJIAN', 'JADWAL']).catch(err => {
       console.warn('AutoSync push error on toggle status:', err);
     });
 

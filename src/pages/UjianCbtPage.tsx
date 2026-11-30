@@ -126,7 +126,7 @@ export default function UjianCbtPage({ initialSubTab }: UjianCbtPageProps = {}) 
   const handlePullCbtData = async (silent: boolean = false) => {
     setIsPullingGoogleSheets(true);
     try {
-      const res = await pullCbtDataFromGoogleSheets({ force: !silent });
+      const res = await pullCbtDataFromGoogleSheets();
       const updatedUjian = db.get('ujian_cbt') || [];
       const deduped = deduplicateUjianSessions(Array.isArray(updatedUjian) ? updatedUjian : []);
       setUjianList(deduped);

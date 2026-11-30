@@ -321,6 +321,16 @@ function App() {
           }
         })
         .catch(() => {});
+    } else {
+      syncCoreSpreadsheetData({ force: false })
+        .then(() => {
+          setTimeout(() => {
+            if (isMounted) {
+              autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false, lite: true }).catch(() => {});
+            }
+          }, 800);
+        })
+        .catch(() => {});
     }
 
     // Listen for autoSyncEngine events
@@ -371,7 +381,7 @@ function App() {
     };
   }, [setSettings, setIsSyncingGlobal, setLastSyncedAt, navigateToTab]);
 
-  // Initial background sync check on login (runs once, respects freshness cache & avoids double-pulls)
+  // Initial background sync check on login (respects freshness cache & avoids heavy double-pulls)
   useEffect(() => {
     if (!isAuthenticated) return;
 
@@ -382,7 +392,7 @@ function App() {
           if (!cancelled) {
             autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false, lite: true }).catch(() => {});
           }
-        }, 1200);
+        }, 600);
       })
       .catch(() => {});
 

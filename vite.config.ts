@@ -57,27 +57,34 @@ export default defineConfig(({mode}) => {
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', '**/sw.js', '**/workbox-*.js', '**/registerSW.js'],
           maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
           navigateFallback: null,
           navigateFallbackDenylist: [/^\/api/, /^\/src\//, /^\/@/, /^\/node_modules\//],
         },
         manifest: {
-          name: 'Remix SISTA TAMBORA',
-          short_name: 'SISTA TAMBORA',
+          id: '/',
+          name: 'SISTA ROMBEL',
+          short_name: 'SISTA ROMBEL',
           description: 'Enterprise Resource Planning (ERP) terintegrasi Sekolah Rombel KTCT Tambora.',
           theme_color: '#4f46e5',
           background_color: '#ffffff',
           display: 'standalone',
+          start_url: '/',
+          scope: '/',
           icons: [
             {
               src: '/logo-rombel.png',
               sizes: '192x192',
-              type: 'image/png'
+              type: 'image/png',
+              purpose: 'any'
             },
             {
               src: '/logo-rombel.png',
               sizes: '512x512',
-              type: 'image/png'
+              type: 'image/png',
+              purpose: 'any'
             }
           ]
         }

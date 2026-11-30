@@ -5,7 +5,7 @@
  */
 
 import { db } from '../data/db';
-import { pullSpecificSheetFromGas, pullSpecificSheetsBatch, pushAllSheetsToGas } from './gasSync';
+import { pullSpecificSheetFromGas, pushAllSheetsToGas } from './gasSync';
 import { autoSyncEngine } from '../data/autoSyncEngine';
 import { deduplicateUjianSessions, deduplicateTokens, deduplicateBankSoalPackages } from './cbtDeduplication';
 import { isDummyBankSoalPackage } from '../data/soalGenerator';
@@ -21,15 +21,6 @@ import {
 } from '../services/cbtQuestionDirectService';
 import { stripQuestionTopicPrefix } from './penugasanScoring';
 import { mergeRemoteWithLocalCbtResults } from '../services/cbtSubmissionService';
-import {
-  extractQuestionKey,
-  extractQuestionOptions,
-  extractQuestionText,
-  extractQuestionType,
-  mergeBankAndSheetQuestions,
-  resolvePositiveQuestionNumber,
-  serializeQuestionKey
-} from './cbtQuestionUtils';
 
 export { deduplicateBankSoalPackages };
 
@@ -226,7 +217,7 @@ export function syncAndLinkAllSessionsAndBankSoal(
 /**
  * Menarik seluruh data CBT langsung dari Google Spreadsheet resmi tanpa dummy
  */
-export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean }): Promise<CbtPullResult> {
+export async function pullCbtDataFromGoogleSheets(): Promise<CbtPullResult> {
   let totalUjian = 0;
   let totalToken = 0;
   let totalBankSoal = 0;
@@ -234,57 +225,26 @@ export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean })
   let totalHasil = 0;
 
   try {
-    const forcePull = Boolean(options?.force);
-    // 1. Tarik 8 sheet CBT sekaligus dalam 1 batch call (menggantikan 8 request paralel terpisah)
-    let resUjian: any = null;
-    let resJadwalUjian: any = null;
-    let resToken: any = null;
-    let resBankSoal: any = null;
-    let resSoal: any = null;
-    let resHasil: any = null;
-    let resLog: any = null;
-    let resRapor: any = null;
-
-    const batchRes = await pullSpecificSheetsBatch(
-      ['UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'BANK_SOAL', 'SOAL', 'HASIL_UJIAN', 'LOG_UJIAN', 'RAPOR_PENDIDIKAN'],
-      { force: forcePull }
-    ).catch(() => null);
-
-    if (batchRes?.success && batchRes.data) {
-      const m = batchRes.data;
-      const pick = (k: string) => {
-        const arr = m[k] ?? m[k.toLowerCase()];
-        return Array.isArray(arr) ? { success: true, data: arr } : null;
-      };
-      resUjian = pick('UJIAN');
-      resJadwalUjian = pick('JADWAL_UJIAN');
-      resToken = pick('TOKEN');
-      resBankSoal = pick('BANK_SOAL');
-      resSoal = pick('SOAL');
-      resHasil = pick('HASIL_UJIAN');
-      resLog = pick('LOG_UJIAN');
-      resRapor = pick('RAPOR_PENDIDIKAN');
-    } else {
-      [
-        resUjian,
-        resJadwalUjian,
-        resToken,
-        resBankSoal,
-        resSoal,
-        resHasil,
-        resLog,
-        resRapor
-      ] = await Promise.all([
-        pullSpecificSheetFromGas('UJIAN', undefined, { force: forcePull }).catch(() => null),
-        pullSpecificSheetFromGas('JADWAL_UJIAN', undefined, { force: forcePull }).catch(() => null),
-        pullSpecificSheetFromGas('TOKEN', undefined, { force: forcePull }).catch(() => null),
-        pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: forcePull }).catch(() => null),
-        pullSpecificSheetFromGas('SOAL', undefined, { force: forcePull }).catch(() => null),
-        pullSpecificSheetFromGas('HASIL_UJIAN').catch(() => null),
-        pullSpecificSheetFromGas('LOG_UJIAN').catch(() => null),
-        pullSpecificSheetFromGas('RAPOR_PENDIDIKAN').catch(() => null)
-      ]);
-    }
+    // 1. Tarik Sheet UJIAN, TOKEN, BANK_SOAL, SOAL secara serentak (Parallel Fast Fetch)
+    const [
+      resUjian,
+      resJadwalUjian,
+      resToken,
+      resBankSoal,
+      resSoal,
+      resHasil,
+      resLog,
+      resRapor
+    ] = await Promise.all([
+      pullSpecificSheetFromGas('UJIAN', undefined, { force: true }).catch(() => null),
+      pullSpecificSheetFromGas('JADWAL_UJIAN', undefined, { force: true }).catch(() => null),
+      pullSpecificSheetFromGas('TOKEN', undefined, { force: true }).catch(() => null),
+      pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true }).catch(() => null),
+      pullSpecificSheetFromGas('SOAL', undefined, { force: true }).catch(() => null),
+      pullSpecificSheetFromGas('HASIL_UJIAN').catch(() => null),
+      pullSpecificSheetFromGas('LOG_UJIAN').catch(() => null),
+      pullSpecificSheetFromGas('RAPOR_PENDIDIKAN').catch(() => null)
+    ]);
 
     const deletedBankIds = getDeletedBankSoalIdSet();
     const deletedSoalIds = getDeletedSoalIdSet();
@@ -300,15 +260,44 @@ export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean })
       : rawRemoteSoalList.filter((s: any) => !isSoalRowDeleted(s, deletedBankIds, deletedSoalIds));
     const questionsByBankId = new Map<string, any[]>();
     remoteSoalList.forEach((s: any) => {
-      const bId = String(s.MAPEL_ID || s.mapelId || s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || s.ExamID || '').trim();
-      const qText = stripQuestionTopicPrefix(extractQuestionText(s));
-      if (bId && qText && !isBankSoalIdDeleted(bId, deletedBankIds)) {
+      const bId = s.MAPEL_ID || s.mapelId || s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || s.ExamID;
+      if (bId && !isBankSoalIdDeleted(bId, deletedBankIds)) {
         if (!questionsByBankId.has(bId)) questionsByBankId.set(bId, []);
 
-        const { parsedOptions, opsiObj } = extractQuestionOptions(s);
-        const tipeVal = extractQuestionType(s);
-        const rawKunci = extractQuestionKey(s);
-        const keyStr = serializeQuestionKey(rawKunci);
+        // Parse Options (JSON string or array)
+        let parsedOptions: any[] = [];
+        const rawOpts = s.Options !== undefined ? s.Options : s.options;
+        if (Array.isArray(rawOpts)) {
+          parsedOptions = rawOpts;
+        } else if (typeof rawOpts === 'string' && rawOpts.trim().length > 0) {
+          try {
+            parsedOptions = JSON.parse(rawOpts);
+          } catch {
+            parsedOptions = [];
+          }
+        }
+
+        const tipeVal = s.TIPE || s.Tipe || s.TipeSoal || s.tipe || s.Type || 'PG';
+        
+        let opsiObj: any = {
+          a: s.PilihanA || s.opsiA || s.opsi?.a || s.a || '',
+          b: s.PilihanB || s.opsiB || s.opsi?.b || s.b || '',
+          c: s.PilihanC || s.opsiC || s.opsi?.c || s.c || '',
+          d: s.PilihanD || s.opsiD || s.opsi?.d || s.d || '',
+          e: s.PilihanE || s.opsiE || s.opsi?.e || s.e || ''
+        };
+
+        if (parsedOptions.length > 0 && typeof parsedOptions[0] === 'string') {
+          opsiObj = {
+            a: parsedOptions[0] || '',
+            b: parsedOptions[1] || '',
+            c: parsedOptions[2] || '',
+            d: parsedOptions[3] || '',
+            e: parsedOptions[4] || ''
+          };
+        }
+
+        const rawKunci = s.CorrectAnswer !== undefined ? s.CorrectAnswer : (s.KunciJawaban !== undefined ? s.KunciJawaban : (s.kunci || s.Kunci || s.key || 'a'));
         let parsedKunci = rawKunci;
         if (typeof rawKunci === 'string' && (rawKunci.startsWith('[') || rawKunci.startsWith('{'))) {
           try {
@@ -316,56 +305,44 @@ export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean })
           } catch {}
         }
 
-        const qNum = resolvePositiveQuestionNumber(s, questionsByBankId.get(bId)!.length);
-        const rawIdStr = String(s.SOAL_ID || s.DetailSoalID || s.id || '').trim();
-        const qId = rawIdStr && !/-nan$/i.test(rawIdStr) ? rawIdStr : `SOAL-${bId}-${qNum}`;
+        const qId = s.SOAL_ID || s.DetailSoalID || s.id || `Q-${String(questionsByBankId.get(bId)!.length + 1).padStart(6, '0')}`;
 
         questionsByBankId.get(bId)!.push({
-          ...s,
           id: qId,
           SOAL_ID: qId,
           DetailSoalID: qId,
           MAPEL_ID: bId,
           BankSoalID: bId,
           UjianID: bId,
-          NomorSoal: qNum,
-          pertanyaan: qText,
-          Pertanyaan: qText,
-          PERTANYAAN: qText,
+          NomorSoal: Number(s.NomorSoal || s.nomor || questionsByBankId.get(bId)!.length + 1),
+          pertanyaan: stripQuestionTopicPrefix(s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || s.Content || s.content || '-'),
+          PERTANYAAN: stripQuestionTopicPrefix(s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || s.Content || s.content || '-'),
           tipe: tipeVal,
           TIPE: tipeVal,
           TipeSoal: tipeVal,
           opsi: opsiObj,
           options: parsedOptions,
           Options: parsedOptions,
-          OptionsJSON: JSON.stringify(parsedOptions),
-          PilihanA: opsiObj.a,
-          PilihanB: opsiObj.b,
-          PilihanC: opsiObj.c,
-          PilihanD: opsiObj.d,
-          PilihanE: opsiObj.e,
-          kunci: keyStr,
-          CorrectAnswer: parsedKunci || '',
-          KunciJawaban: keyStr,
+          kunci: parsedKunci,
+          CorrectAnswer: parsedKunci,
+          KunciJawaban: typeof parsedKunci === 'string' ? parsedKunci : JSON.stringify(parsedKunci),
           bobot: Number(s.BOBOT !== undefined ? s.BOBOT : (s.Bobot !== undefined ? s.Bobot : (s.bobot || 5))),
           BOBOT: Number(s.BOBOT !== undefined ? s.BOBOT : (s.Bobot !== undefined ? s.Bobot : (s.bobot || 5))),
           isRequired: String(s.IsRequired !== undefined ? s.IsRequired : (s.isRequired !== undefined ? s.isRequired : 'TRUE')).toUpperCase() === 'TRUE',
           IsRequired: String(s.IsRequired !== undefined ? s.IsRequired : (s.isRequired !== undefined ? s.isRequired : 'TRUE')).toUpperCase() === 'TRUE',
           pembahasan: s.PembahasanRasional || s.Pembahasan || s.pembahasan || '',
-          PembahasanRasional: s.PembahasanRasional || s.Pembahasan || s.pembahasan || '',
-          ContohJawaban: s.ContohJawaban || s.contohJawabanIdeal || '',
-          gambar: s.GAMBAR_URL || s.GambarURL || s.GambarIlustrasiUrl || s.LinkGambar || s['Link Gambar'] || s.Gambar || s.gambar || s.gambarUrl || s.imageUrl || '',
-          GAMBAR_URL: s.GAMBAR_URL || s.GambarIlustrasiUrl || s.GambarURL || s.LinkGambar || s.Gambar || '',
+          gambar: s.GAMBAR_URL || s.GambarURL || s.LinkGambar || s['Link Gambar'] || s.Gambar || s.gambar || s.gambarUrl || s.imageUrl || '',
+          GAMBAR_URL: s.GAMBAR_URL || s.GambarURL || s.LinkGambar || s.Gambar || '',
           mapel: s.MAPEL || s.MataPelajaran || s.mapel || '',
           MAPEL: s.MAPEL || s.MataPelajaran || s.mapel || '',
-          temaModul: s.TemaModul || s['tema Modul'] || s.temaModul || '',
-          'tema Modul': s.TemaModul || s['tema Modul'] || s.temaModul || '',
-          subKe: s['sub Ke'] || s.subKe || String(qNum),
-          'sub Ke': s['sub Ke'] || s.subKe || String(qNum),
-          kodeSubTugas: s.KodeSubTugas || s['kode Sub Tugas'] || s.kodeSubTugas || '',
-          'kode Sub Tugas': s.KodeSubTugas || s['kode Sub Tugas'] || s.kodeSubTugas || '',
-          topikSubTugas: s.TopikSubTugas || s['topik Sub Tugas'] || s.topikSubTugas || '',
-          'topik Sub Tugas': s.TopikSubTugas || s['topik Sub Tugas'] || s.topikSubTugas || '',
+          temaModul: s['tema Modul'] || s.temaModul || '',
+          'tema Modul': s['tema Modul'] || s.temaModul || '',
+          subKe: s['sub Ke'] || s.subKe || '1',
+          'sub Ke': s['sub Ke'] || s.subKe || '1',
+          kodeSubTugas: s['kode Sub Tugas'] || s.kodeSubTugas || '',
+          'kode Sub Tugas': s['kode Sub Tugas'] || s.kodeSubTugas || '',
+          topikSubTugas: s['topik Sub Tugas'] || s.topikSubTugas || '',
+          'topik Sub Tugas': s['topik Sub Tugas'] || s.topikSubTugas || '',
           kelas: String(s.KELAS || s.Kelas || s.kelas || ''),
           KELAS: String(s.KELAS || s.Kelas || s.kelas || '')
         });
@@ -389,7 +366,7 @@ export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean })
     } else if (resBankSoal && resBankSoal.success && filteredRemoteBanks.length > 0) {
       processedBankSoal = filteredRemoteBanks.map((b: any, idx: number) => {
         const id = b.id || b.BankSoalID || `BNK-${idx + 1}`;
-        let soalList: any[] = [];
+        let soalList = [];
         if (Array.isArray(b.soalList)) {
           soalList = b.soalList;
         } else if (b.SoalJSON && typeof b.SoalJSON === 'string') {
@@ -399,9 +376,10 @@ export async function pullCbtDataFromGoogleSheets(options?: { force?: boolean })
             soalList = [];
           }
         }
-        const sheetRows = questionsByBankId.get(id) || [];
-        soalList = mergeBankAndSheetQuestions(soalList, sheetRows, id)
-          .filter((q: any) => !isSoalRowDeleted(q, deletedBankIds, deletedSoalIds));
+        if (soalList.length === 0 && questionsByBankId.has(id)) {
+          soalList = questionsByBankId.get(id) || [];
+        }
+        soalList = (Array.isArray(soalList) ? soalList : []).filter((q: any) => !isSoalRowDeleted(q, deletedBankIds, deletedSoalIds));
 
         const durasiVal = Number(b.durasi || b.Durasi || b.durasiMenit || b.DurasiMenit) || 30;
 

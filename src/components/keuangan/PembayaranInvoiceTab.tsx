@@ -180,7 +180,7 @@ export default function PembayaranInvoiceTab({ onPrintInvoice, onNavigateTagihan
     try {
       let remotePem: any[] = [];
       const fastRes = await pullSpecificSheetFromGas('PEMBAYARAN', gasUrl);
-      if (fastRes.success && Array.isArray(fastRes.data)) {
+      if (fastRes.success && Array.isArray(fastRes.data) && fastRes.data.length > 0) {
         remotePem = fastRes.data;
       } else {
         const res = await pullAllSheetsFromGas(gasUrl);

@@ -10,13 +10,6 @@ import {
   STANDARD_20_SOAL_COMPOSITION,
   SOAL_SPREADSHEET_COLUMNS 
 } from '../types/penugasanSoal';
-import {
-  extractQuestionKey,
-  extractQuestionOptions,
-  extractQuestionText,
-  extractQuestionType,
-  serializeQuestionKey
-} from './cbtQuestionUtils';
 
 export interface EssayScoreOverrideItem {
   score: number | null;
@@ -859,13 +852,13 @@ export function normalizeAnyQuestionToPenugasanItem(
   }
 
   // 1. SOAL_ID
-  const soalId = String(raw.SOAL_ID || raw.DetailSoalID || raw.detailSoalId || raw.id || raw.QuestionID || `Q-${String(index + 1).padStart(6, '0')}`).trim();
+  const soalId = String(raw.SOAL_ID || raw.id || raw.QuestionID || `Q-${String(index + 1).padStart(6, '0')}`).trim();
   
   // 2. MAPEL_ID
-  const mapelId = String(raw.MAPEL_ID || raw.BankSoalID || raw.bankSoalId || raw.ExamID || raw.examId || raw.tugasId || defaultExamId).trim();
+  const mapelId = String(raw.MAPEL_ID || raw.ExamID || raw.examId || raw.tugasId || defaultExamId).trim();
 
-  // 3. TIPE (support TipeSoal canonical header + TIPE/tipe/Type)
-  let tipeRaw = extractQuestionType(raw).trim().toUpperCase();
+  // 3. TIPE
+  let tipeRaw = String(raw.TIPE || raw.Type || raw.tipe || raw.type || 'PG').trim().toUpperCase();
   let tipe: SoalType = 'PG';
   if (tipeRaw === 'PG_KOMPLEKS' || tipeRaw === 'PG KOMPLEKS' || tipeRaw === 'COMPLEX_PG') tipe = 'PG_KOMPLEKS';
   else if (tipeRaw === 'BS' || tipeRaw === 'BENAR SALAH' || tipeRaw === 'BENAR_SALAH' || tipeRaw === 'TRUE_FALSE') tipe = 'BS';
@@ -873,25 +866,38 @@ export function normalizeAnyQuestionToPenugasanItem(
   else if (tipeRaw === 'ESAI' || tipeRaw === 'ESSAY' || tipeRaw === 'URAIAN' || tipeRaw === 'ISIAN' || tipeRaw === 'ISIAN_SINGKAT' || tipeRaw === 'ISIAN SINGKAT') tipe = 'Esai';
   else tipe = 'PG';
 
-  // 4. PERTANYAAN (include canonical Pertanyaan / Soal headers!)
-  const pertanyaan = stripQuestionTopicPrefix(extractQuestionText(raw));
+  // 4. PERTANYAAN
+  const pertanyaan = stripQuestionTopicPrefix(String(raw.PERTANYAAN || raw.Content || raw.pertanyaan || raw.soal || raw.question || '').trim());
 
   // 5. GAMBAR_URL
-  const gambarUrl = String(raw.GAMBAR_URL || raw.GambarIlustrasiUrl || raw.ImageURL || raw.gambar || raw.gambarUrl || raw.LinkGambar || raw.image || '').trim();
+  const gambarUrl = String(raw.GAMBAR_URL || raw.ImageURL || raw.gambar || raw.gambarUrl || raw.LinkGambar || raw.image || '').trim();
 
-  // 6. Options (merge Options / OptionsJSON / opsi / PilihanA..E)
-  const { parsedOptions } = extractQuestionOptions(raw);
-  const options = parsedOptions.length > 0 ? JSON.stringify(parsedOptions) : '[]';
+  // 6. Options
+  let options = raw.Options !== undefined ? raw.Options : (raw.options !== undefined ? raw.options : raw.opsi);
+  if (options && typeof options === 'object' && !Array.isArray(options) && (options.a || options.A)) {
+    // Jika opsi format {a: "...", b: "...", c: "...", d: "...", e: "..."}
+    const arr = [options.a || options.A, options.b || options.B, options.c || options.C, options.d || options.D, options.e || options.E].filter(Boolean);
+    options = JSON.stringify(arr);
+  } else if (Array.isArray(options)) {
+    options = JSON.stringify(options);
+  } else if (typeof options !== 'string') {
+    options = '[]';
+  }
 
-  // 7. CorrectAnswer (never let empty string "" shadow KunciJawaban/kunci/ContohJawaban)
-  const correctAnswer = serializeQuestionKey(extractQuestionKey(raw));
+  // 7. CorrectAnswer
+  let correctAnswer = raw.CorrectAnswer !== undefined ? raw.CorrectAnswer : (raw.kunci !== undefined ? raw.kunci : (raw.kunciJawaban || raw.key || ''));
+  if (typeof correctAnswer === 'object') {
+    correctAnswer = JSON.stringify(correctAnswer);
+  } else {
+    correctAnswer = String(correctAnswer || '').trim();
+  }
 
   // 8. IsRequired
   const reqRaw = raw.IsRequired !== undefined ? raw.IsRequired : raw.isRequired;
   const isRequired = (reqRaw === true || String(reqRaw).toUpperCase() === 'TRUE') ? 'TRUE' : 'FALSE';
 
   // 9. BOBOT
-  const bobot = Number(raw.BOBOT || raw.Bobot || raw.bobot || raw.Point || raw.point || 5) || 5;
+  const bobot = Number(raw.BOBOT || raw.bobot || raw.Point || raw.point || 5) || 5;
 
   return {
     SOAL_ID: soalId,

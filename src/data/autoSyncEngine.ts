@@ -33,15 +33,6 @@ import { generateKenaikanKelasFromStudents } from '../services/kenaikanKelasServ
 import { mergeRemoteWithLocalCbtResults } from '../services/cbtSubmissionService';
 import { mergeRemoteWithLocalPenugasanResults } from '../services/examDraftSyncService';
 import { MASTER_TABLES_151 } from './masterDatabase137';
-import {
-  extractQuestionKey,
-  extractQuestionOptions,
-  extractQuestionText,
-  extractQuestionType,
-  mergeBankAndSheetQuestions,
-  resolvePositiveQuestionNumber,
-  serializeQuestionKey
-} from '../utils/cbtQuestionUtils';
 
 export interface AutoSyncStatus {
   state: 'idle' | 'syncing' | 'success' | 'error' | 'disabled';
@@ -245,8 +236,8 @@ export const DB_KEY_TO_SHEET_TABLES: { [dbKey: string]: string[] } = {
   bank_soal: ['BANK_SOAL', 'SOAL'],
   ujian_cbt: ['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN'],
   cbt_exams: ['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN'],
-  cbt_schedules: ['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN'],
-  jadwal_ujian: ['UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN'],
+  cbt_schedules: ['UJIAN', 'CBT_UJIAN', 'JADWAL', 'JADWAL_UJIAN'],
+  jadwal_ujian: ['UJIAN', 'CBT_UJIAN', 'JADWAL', 'JADWAL_UJIAN'],
   cbt_token_history: ['TOKEN', 'CBT_TOKEN'],
   cbt_tokens: ['TOKEN', 'CBT_TOKEN'],
   cbt_exam_questions: ['SOAL', 'BANK_SOAL'],
@@ -1866,42 +1857,26 @@ class AutoSyncEngine {
     const questionsByBankId = new Map<string, any[]>();
     if (Array.isArray(remoteSoal) && remoteSoal.length > 0) {
       remoteSoal.forEach((s: any) => {
-        const bId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || s.MAPEL_ID || s.mapelId || '').trim();
-        const qText = extractQuestionText(s);
-        if (bId && qText && !isBankSoalIdDeleted(bId, deletedBankIds)) {
+        const bId = s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || s.MAPEL_ID || s.mapelId;
+        if (bId && !isBankSoalIdDeleted(bId, deletedBankIds)) {
           if (!questionsByBankId.has(bId)) questionsByBankId.set(bId, []);
-          const { parsedOptions, opsiObj } = extractQuestionOptions(s);
-          const rawKey = extractQuestionKey(s);
-          const keyStr = serializeQuestionKey(rawKey);
-          const qNum = resolvePositiveQuestionNumber(s, questionsByBankId.get(bId)!.length);
-          const rawDetailId = String(s.DetailSoalID || s.SOAL_ID || s.id || '').trim();
-          const detailId = rawDetailId && !/-nan$/i.test(rawDetailId) ? rawDetailId : `SOAL-${bId}-${qNum}`;
           questionsByBankId.get(bId)!.push({
-            ...s,
-            id: qNum,
-            NomorSoal: qNum,
-            SOAL_ID: detailId,
-            DetailSoalID: detailId,
-            pertanyaan: qText,
-            Pertanyaan: qText,
-            PERTANYAAN: qText,
-            tipe: extractQuestionType(s),
-            TipeSoal: extractQuestionType(s),
-            opsi: opsiObj,
-            options: parsedOptions,
-            Options: parsedOptions,
-            OptionsJSON: JSON.stringify(parsedOptions),
-            PilihanA: opsiObj.a,
-            PilihanB: opsiObj.b,
-            PilihanC: opsiObj.c,
-            PilihanD: opsiObj.d,
-            PilihanE: opsiObj.e,
-            kunci: keyStr,
-            KunciJawaban: keyStr,
-            CorrectAnswer: rawKey || '',
+            id: Number(s.NomorSoal || s.nomor || questionsByBankId.get(bId)!.length + 1),
+            SOAL_ID: s.SOAL_ID || s.DetailSoalID || s.id,
+            DetailSoalID: s.DetailSoalID || s.SOAL_ID || s.id,
+            pertanyaan: s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || '-',
+            tipe: s.TIPE || s.TipeSoal || s.tipe || 'Pilihan Ganda',
+            opsi: {
+              a: s.PilihanA || s.opsiA || s.opsi?.a || s.a || '',
+              b: s.PilihanB || s.opsiB || s.opsi?.b || s.b || '',
+              c: s.PilihanC || s.opsiC || s.opsi?.c || s.c || '',
+              d: s.PilihanD || s.opsiD || s.opsi?.d || s.d || '',
+              e: s.PilihanE || s.opsiE || s.opsi?.e || s.e || ''
+            },
+            kunci: String(s.CorrectAnswer || s.KunciJawaban || s.kunci || s.Kunci || 'a').toLowerCase(),
             bobot: Number(s.BOBOT || s.Bobot || s.bobot || 5),
             pembahasan: s.PembahasanRasional || s.Pembahasan || s.pembahasan || '',
-            gambar: s.GAMBAR_URL || s.GambarIlustrasiUrl || s.Gambar || s.LinkGambar || s['Link Gambar'] || s.gambar || s.gambarUrl || s.imageUrl || ''
+            gambar: s.GAMBAR_URL || s.Gambar || s.LinkGambar || s['Link Gambar'] || s.gambar || s.gambarUrl || s.imageUrl || ''
           });
         }
       });
@@ -1948,8 +1923,11 @@ class AutoSyncEngine {
           }
         }
 
-        const sheetRows = questionsByBankId.get(id) || [];
-        soalList = mergeBankAndSheetQuestions(soalList, sheetRows, id).filter(s => !isDummyQuestion(s));
+        if (soalList.length === 0 && questionsByBankId.has(id)) {
+          soalList = questionsByBankId.get(id) || [];
+        }
+
+        soalList = (soalList || []).filter(s => !isDummyQuestion(s));
 
         const jumlahSoal = soalList.length || Number(b.jumlahSoal || b.JumlahSoal || 0);
         const tipeSoal = b.tipeSoal || b.TipeSoal || `${jumlahSoal} Pilihan Ganda`;
@@ -2050,54 +2028,34 @@ class AutoSyncEngine {
       combinedBank.forEach((pkg: any) => {
         if (Array.isArray(pkg.soalList)) {
           pkg.soalList.forEach((q: any, qIdx: number) => {
-            const qText = extractQuestionText(q);
-            if (!qText) return;
-            const qNum = resolvePositiveQuestionNumber(q, qIdx);
-            const rawDetail = String(q.DetailSoalID || q.SOAL_ID || '').trim();
-            const detailId = rawDetail && !/-nan$/i.test(rawDetail) ? rawDetail : `SOAL-${pkg.id}-${qNum}`;
-            const { parsedOptions, opsiObj } = extractQuestionOptions(q);
-            const rawKey = extractQuestionKey(q);
-            const keyStr = serializeQuestionKey(rawKey);
-            const tipeStr = extractQuestionType(q);
-            const pembStr = q.pembahasan || q.PembahasanRasional || q.Pembahasan || '';
             flatQuestions.push({
-              ...q,
-              id: detailId,
-              DetailSoalID: detailId,
-              SOAL_ID: detailId,
+              id: `${pkg.id}_${q.id || qIdx + 1}`,
+              DetailSoalID: `${pkg.id}_${q.id || qIdx + 1}`,
               BankSoalID: pkg.id,
               bankSoalId: pkg.id,
-              UjianID: pkg.id,
-              NomorSoal: qNum,
-              nomor: qNum,
-              pertanyaan: qText,
-              Pertanyaan: qText,
-              PERTANYAAN: qText,
-              soal: qText,
-              tipe: tipeStr,
-              TIPE: tipeStr,
-              TipeSoal: tipeStr,
-              opsi: opsiObj,
-              options: parsedOptions,
-              Options: parsedOptions,
-              OptionsJSON: JSON.stringify(parsedOptions),
-              opsiA: opsiObj.a,
-              PilihanA: opsiObj.a,
-              opsiB: opsiObj.b,
-              PilihanB: opsiObj.b,
-              opsiC: opsiObj.c,
-              PilihanC: opsiObj.c,
-              opsiD: opsiObj.d,
-              PilihanD: opsiObj.d,
-              opsiE: opsiObj.e,
-              PilihanE: opsiObj.e,
-              kunci: keyStr,
-              KunciJawaban: keyStr,
-              CorrectAnswer: rawKey || '',
-              bobot: q.bobot || q.Bobot || q.BOBOT || 5,
-              Bobot: q.bobot || q.Bobot || q.BOBOT || 5,
-              pembahasan: pembStr,
-              PembahasanRasional: pembStr
+              NomorSoal: q.id || qIdx + 1,
+              nomor: q.id || qIdx + 1,
+              pertanyaan: q.pertanyaan || '',
+              Pertanyaan: q.pertanyaan || '',
+              soal: q.pertanyaan || '',
+              tipe: q.tipe || 'Pilihan Ganda',
+              TipeSoal: q.tipe || 'Pilihan Ganda',
+              opsiA: q.opsi?.a || (q as any).opsiA || '',
+              PilihanA: q.opsi?.a || (q as any).opsiA || '',
+              opsiB: q.opsi?.b || (q as any).opsiB || '',
+              PilihanB: q.opsi?.b || (q as any).opsiB || '',
+              opsiC: q.opsi?.c || (q as any).opsiC || '',
+              PilihanC: q.opsi?.c || (q as any).opsiC || '',
+              opsiD: q.opsi?.d || (q as any).opsiD || '',
+              PilihanD: q.opsi?.d || (q as any).opsiD || '',
+              opsiE: q.opsi?.e || (q as any).opsiE || '',
+              PilihanE: q.opsi?.e || (q as any).opsiE || '',
+              kunci: String(q.kunci || 'a').toLowerCase(),
+              KunciJawaban: String(q.kunci || 'a').toLowerCase(),
+              bobot: q.bobot || 5,
+              Bobot: q.bobot || 5,
+              pembahasan: q.pembahasan || '',
+              PembahasanRasional: q.pembahasan || ''
             });
           });
         }
