@@ -7,6 +7,7 @@ import { getStoredGasUrl } from '../utils/gasSync';
 
 const DRAFT_KEY_PREFIX = 'sista_exam_draft_v1_';
 const OFFLINE_QUEUE_KEY = 'sista_offline_submit_queue_v1';
+const RECENT_PENUGASAN_RESULTS_KEY = 'sista_recent_penugasan_results_v1';
 
 export type DraftSyncState = 'IDLE' | 'MENYIMPAN' | 'TERSIMPAN' | 'OFFLINE' | 'GAGAL_MENYIMPAN';
 
@@ -253,6 +254,75 @@ export function pruneCompletedDraftFromMemory(targetIds: string[], studentKeys: 
   }
 }
 
+export function getRecentLocalPenugasanResults(): any[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(RECENT_PENUGASAN_RESULTS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export function persistPenugasanResultLocally(record: any): void {
+  if (typeof window === 'undefined' || !record) return;
+  try {
+    const tId = String(record.TugasID || record.tugasId || record.KodeSubTugas || record.kodeSubTugas || '').trim();
+    const cleanNisn = String(record.NISN || record.nisn || record.SiswaID || record.siswaId || '').replace(/^'+/, '').trim();
+    if (!tId) return;
+
+    const existingRecent = getRecentLocalPenugasanResults();
+    const nextRecent = [
+      record,
+      ...existingRecent.filter((r: any) => {
+        const rT = String(r.TugasID || r.tugasId || r.KodeSubTugas || '').trim();
+        const rN = String(r.NISN || r.nisn || r.SiswaID || r.siswaId || '').replace(/^'+/, '').trim();
+        return !(rT === tId && rN === cleanNisn);
+      })
+    ].slice(0, 80);
+    localStorage.setItem(RECENT_PENUGASAN_RESULTS_KEY, JSON.stringify(nextRecent));
+
+    for (const dbKey of ['PENGUMPULAN_TUGAS', 'pengumpulan_tugas', 'hasil_tugas_kbm', 'assignment_submissions']) {
+      const existing = db.get<any>(dbKey) || [];
+      const filtered = (Array.isArray(existing) ? existing : []).filter((r: any) => {
+        const rT = String(r.TugasID || r.tugasId || '').trim();
+        const rN = String(r.NISN || r.nisn || r.SiswaID || r.siswaId || '').replace(/^'+/, '').trim();
+        return !(rT === tId && rN === cleanNisn);
+      });
+      db.set(dbKey, [record, ...filtered], { skipPush: true });
+    }
+  } catch {}
+}
+
+export function mergeRemoteWithLocalPenugasanResults(remoteRows: any[]): any[] {
+  const remoteList = Array.isArray(remoteRows) ? [...remoteRows] : [];
+  const localSources = [
+    ...getRecentLocalPenugasanResults(),
+    ...getOfflineSubmissionQueue().filter((q) => q.mode === 'penugasan' && q.payload).map((q) => q.payload)
+  ];
+  if (localSources.length === 0) return remoteList;
+
+  const seenKeys = new Set<string>();
+  remoteList.forEach((r: any) => {
+    const tId = String(r.TugasID || r.tugasId || '').trim().toLowerCase();
+    const nKey = String(r.NISN || r.nisn || r.SiswaID || r.siswaId || '').replace(/^'+/, '').replace(/\D/g, '').replace(/^0+/, '').trim().toLowerCase();
+    if (tId && nKey) seenKeys.add(`${tId}::${nKey}`);
+  });
+
+  const merged = [...remoteList];
+  localSources.forEach((loc: any) => {
+    const tId = String(loc.TugasID || loc.tugasId || '').trim().toLowerCase();
+    const nKey = String(loc.NISN || loc.nisn || loc.SiswaID || loc.siswaId || '').replace(/^'+/, '').replace(/\D/g, '').replace(/^0+/, '').trim().toLowerCase();
+    if (tId && nKey && !seenKeys.has(`${tId}::${nKey}`)) {
+      seenKeys.add(`${tId}::${nKey}`);
+      merged.unshift(loc);
+    }
+  });
+  return merged;
+}
+
 export async function gradeAllEssaysAndSummarize(params: {
   questions: PenugasanSoalItem[];
   answers: Record<string, any>;
@@ -427,29 +497,9 @@ export async function submitPenugasanComplete(params: {
     WaktuKumpul: nowIso
   };
 
-  // Update local db immediately for instant PortalSiswa state reflection
-  const existing = db.get<any>('hasil_tugas_kbm') || [];
-  const filtered = existing.filter(
-    (r: any) =>
-      !(String(r.TugasID || r.tugasId || '') === tugasId &&
-        String(r.NISN || r.nisn || r.SiswaID || '').replace(/^'+/, '') === cleanNisn)
-  );
-  const nextList = [submissionPayload, ...filtered];
-  db.set('hasil_tugas_kbm', nextList, { skipPush: true });
-  db.set('PENGUMPULAN_TUGAS', nextList, { skipPush: true });
-
-  // Prune completed draft from local draft cache too
-  for (const draftKey of ['exam_drafts', 'cbt_draft_answers']) {
-    const drafts = (db.get(draftKey) as any[]) || [];
-    if (Array.isArray(drafts) && drafts.length > 0) {
-      const cleanedDrafts = drafts.filter((d: any) => {
-        const dEx = String(d.TugasID || d.tugasId || d.UjianID || d.ujianId || '').trim();
-        const dNisn = String(d.NISN || d.nisn || d.SiswaID || d.siswaId || '').replace(/^'+/, '').trim();
-        return !(dEx === tugasId && dNisn === cleanNisn);
-      });
-      db.set(draftKey, cleanedDrafts, { skipPush: true });
-    }
-  }
+  // Update local db + backup recent penugasan store immediately for instant PortalSiswa lock
+  persistPenugasanResultLocally(submissionPayload);
+  pruneCompletedDraftFromMemory([tugasId, kodeSubTugas || ''].filter(Boolean), [cleanNisn, studentId]);
 
   const studentDraftKey = cleanNisn || studentId || namaSiswa;
 
@@ -461,6 +511,9 @@ export async function submitPenugasanComplete(params: {
       payload: submissionPayload
     });
     clearLocalDraft('penugasan', tugasId, studentDraftKey);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'hasil_tugas_kbm' } }));
+    }
     return {
       success: true,
       queuedOffline: true,
@@ -481,7 +534,13 @@ export async function submitPenugasanComplete(params: {
     });
     const data = await res.json();
     if (res.ok && data?.success) {
+      if (data.record) {
+        persistPenugasanResultLocally(data.record);
+      }
       clearLocalDraft('penugasan', tugasId, studentDraftKey);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'hasil_tugas_kbm' } }));
+      }
       return {
         success: true,
         queuedOffline: false,

@@ -20,6 +20,7 @@ import { setSemesterAndTahunAjaran, normalizeSemesterType } from '../lib/semeste
 import { resetDatabaseToProduction } from '../utils/coreDataSync';
 import { saveStoredGasUrl } from '../utils/gasSync';
 import { AuthService } from '../services/authService';
+import { ensureAdminSessionToken } from '../lib/adminSession';
 import Swal from 'sweetalert2';
 
 export default function Settings() {
@@ -487,6 +488,7 @@ export default function Settings() {
   };
 
   const [isMigratingColumns, setIsMigratingColumns] = useState(false);
+  const [isOrganizingSheet, setIsOrganizingSheet] = useState(false);
 
   const handleDownloadCodeGs = () => {
     const blob = new Blob([GAS_TEMPLATE], { type: 'text/plain;charset=utf-8' });
@@ -506,14 +508,14 @@ export default function Settings() {
       const resp = await fetch('/api/database/migrate-missing-columns', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spreadsheetId })
+        body: JSON.stringify({ spreadsheetId, scriptUrl: url })
       });
       const data = await resp.json();
       Swal.fire({
         icon: data.success ? 'success' : 'warning',
         title: 'Penyesuaian Kolom Spreadsheet Selesai!',
         html: `<div class="text-xs text-slate-700 text-left space-y-2">
-          <p>${data.message || 'Seluruh kolom dan skema master database (88 sheet) telah diperiksa dan disinkronkan.'}</p>
+          <p>${data.message || `Seluruh kolom dan skema master database (${MASTER_TABLES_137.length} sheet) telah diperiksa dan disinkronkan.`}</p>
           <div class="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-indigo-900 font-medium">
             ✅ <b>Proteksi Data Aktif:</b> Data dan baris yang sudah ada sebelumnya tetap aman 100% (zero data loss). Hanya kolom baru yang belum ada di Google Sheets yang ditambahkan di akhir baris header.
           </div>
@@ -532,6 +534,88 @@ export default function Settings() {
     }
   };
 
+  const handleOrganizeSpreadsheet = async () => {
+    const confirmRes = await Swal.fire({
+      icon: 'question',
+      title: 'Rapihkan Tab & Header Spreadsheet?',
+      html: `<div class="text-xs text-slate-700 text-left space-y-2">
+        <p>Proses ini akan menata Google Spreadsheet (${MASTER_TABLES_137.length} tabel resmi):</p>
+        <ul class="list-disc pl-4 space-y-1">
+          <li>Mengurutkan tab sesuai standar <b>${MASTER_TABLES_137.length} tabel aplikasi</b>.</li>
+          <li>Menyejajarkan urutan header & memindahkan nilai dari nama header lama/alias ke header resmi.</li>
+          <li>Menandai <b>WARNA MERAH</b> pada header kolom & tab ekstra yang tidak dipakai aplikasi agar mudah Anda review/hapus manual.</li>
+        </ul>
+        <div class="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 font-semibold">
+          🛡️ <b>TIDAK ADA data, baris, kolom, atau tab yang dihapus otomatis.</b>
+        </div>
+      </div>`,
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Rapihkan Sekarang',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#0f766e'
+    });
+    if (!confirmRes.isConfirmed) return;
+
+    const bearer = await ensureAdminSessionToken(adminUser);
+    if (!bearer) return;
+
+    setIsOrganizingSheet(true);
+    try {
+      const resp = await fetch('/api/spreadsheet/organize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${bearer}`
+        },
+        body: JSON.stringify({ spreadsheetId, scriptUrl: url })
+      });
+      const data = await resp.json();
+      const rep = data?.report || {};
+      const unusedEntries = Object.entries(rep.unusedColumnsBySheet || {});
+      const unusedListHtml = unusedEntries.length > 0
+        ? `<div class="max-h-40 overflow-y-auto bg-rose-50 border border-rose-200 rounded-xl p-2.5 text-[11px] text-rose-900 space-y-1">
+            <b>Kolom Ditandai Merah (Siap Review Manual):</b>
+            ${unusedEntries.map(([sName, cols]: any) => `<div>• <b>${sName}</b>: ${(Array.isArray(cols) ? cols : []).join(', ')}</div>`).join('')}
+          </div>`
+        : '';
+      const extraTabsHtml = Array.isArray(rep.extraTabNames) && rep.extraTabNames.length > 0
+        ? `<div class="bg-rose-50 border border-rose-200 rounded-xl p-2.5 text-[11px] text-rose-900">
+            <b>Tab Ekstra Ditandai Merah (${rep.extraTabNames.length}):</b> ${rep.extraTabNames.join(', ')}
+          </div>`
+        : '';
+
+      await Swal.fire({
+        icon: data.success ? 'success' : 'error',
+        title: data.success ? 'Penataan Spreadsheet Selesai!' : 'Gagal Menata Spreadsheet',
+        html: `<div class="text-xs text-slate-700 text-left space-y-2">
+          <p>${data.message || data.error || 'Selesai memproses struktur Spreadsheet.'}</p>
+          ${data.success ? `
+            <div class="grid grid-cols-2 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px]">
+              <div>Tab Diperiksa: <b>${rep.sheetsChecked ?? 0}</b></div>
+              <div>Tab Diurutkan: <b>${rep.sheetsReordered ?? 0}</b></div>
+              <div>Header Dirapikan: <b>${rep.columnsAligned ?? 0}</b></div>
+              <div>Nilai Alias Dipindah: <b>${rep.valuesMigratedFromAliases ?? 0}</b></div>
+              <div>Kolom Merah: <b>${rep.unusedColumnsMarkedRed ?? 0}</b></div>
+              <div>Tab Merah: <b>${rep.extraSheetsMarkedRed ?? 0}</b></div>
+            </div>
+          ` : ''}
+          ${unusedListHtml}
+          ${extraTabsHtml}
+        </div>`,
+        confirmButtonColor: '#0f766e'
+      });
+    } catch (err: any) {
+      await Swal.fire({
+        icon: 'error',
+        title: 'Gagal Menata Spreadsheet',
+        text: err?.message || 'Terjadi kesalahan jaringan saat menghubungi server.',
+        confirmButtonColor: '#4f46e5'
+      });
+    } finally {
+      setIsOrganizingSheet(false);
+    }
+  };
+
   return (
     <div className="max-w-4xl mx-auto space-y-8 pb-10">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white/80 p-5 rounded-3xl border border-indigo-100 shadow-sm">
@@ -543,12 +627,22 @@ export default function Settings() {
           <button
             type="button"
             onClick={handleMigrateMissingColumns}
-            disabled={isMigratingColumns}
+            disabled={isMigratingColumns || isOrganizingSheet}
             className="flex items-center gap-2 px-4 py-3 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm shadow-md transition cursor-pointer disabled:opacity-50"
             title="Periksa dan otomatis tambahkan kolom-kolom baru/kurang ke Google Spreadsheet tanpa menghapus data"
           >
             <Zap size={16} className={isMigratingColumns ? 'animate-spin' : ''} />
             <span>{isMigratingColumns ? 'Menyesuaikan Kolom...' : 'LENGKAPI KOLOM SPREADSHEET'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleOrganizeSpreadsheet}
+            disabled={isOrganizingSheet || isMigratingColumns}
+            className="flex items-center gap-2 px-4 py-3 bg-teal-600 hover:bg-teal-700 active:scale-95 text-white font-black rounded-2xl text-xs sm:text-sm shadow-md transition cursor-pointer disabled:opacity-50"
+            title="Rapikan urutan tab & header kanonik dan tandai merah kolom/tab tidak terpakai tanpa menghapus data"
+          >
+            <RefreshCw size={16} className={isOrganizingSheet ? 'animate-spin' : ''} />
+            <span>{isOrganizingSheet ? 'Merapikan Tab & Header...' : 'RAPIHKAN TAB & HEADER SPREADSHEET'}</span>
           </button>
           <button
             type="button"

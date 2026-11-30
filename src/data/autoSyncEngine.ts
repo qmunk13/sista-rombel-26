@@ -3,7 +3,7 @@ import { useStore, cleanStudentClass } from '../store';
 import { fetchFromGAS, assertGasWriteSuccess } from '../lib/api';
 import { getAllAppDataForSync } from './syncAllData';
 import { DEFAULT_APP_CONFIG } from './config';
-import { pullAllSheetsFromGas, isValidGasUrl, pullSpecificSheetFromGas, getStoredGasUrl } from '../utils/gasSync';
+import { pullAllSheetsFromGas, pullSpecificSheetsBatch, isValidGasUrl, pullSpecificSheetFromGas, getStoredGasUrl } from '../utils/gasSync';
 import { validateKurikulumModulSchema, KurikulumModulValidationResult, validateMasterSilabusSchema, MasterSilabusValidationResult } from './kurikulumModulData';
 import { isDummyQuestion, isDummyBankSoalPackage } from './soalGenerator';
 import { normalizeSemesterType } from '../lib/semester';
@@ -31,6 +31,8 @@ import {
 } from '../services/cbtQuestionDirectService';
 import { generateKenaikanKelasFromStudents } from '../services/kenaikanKelasService';
 import { mergeRemoteWithLocalCbtResults } from '../services/cbtSubmissionService';
+import { mergeRemoteWithLocalPenugasanResults } from '../services/examDraftSyncService';
+import { MASTER_TABLES_151 } from './masterDatabase137';
 
 export interface AutoSyncStatus {
   state: 'idle' | 'syncing' | 'success' | 'error' | 'disabled';
@@ -642,6 +644,7 @@ class AutoSyncEngine {
   private isPulling: boolean = false;
   private recentLocalEdits: Map<string, number> = new Map();
   private recentLocalProtectUntil: Map<string, number> = new Map();
+  private remoteRowCounts: Map<string, number> = new Map();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -750,6 +753,32 @@ class AutoSyncEngine {
     return (Date.now() - editTime) < maxAgeMs;
   }
 
+  public setRemoteRowCount(tableName: string, count: number) {
+    const key = String(tableName || '').trim().toUpperCase();
+    if (!key || !Number.isFinite(count) || count < 0) return;
+    this.remoteRowCounts.set(key, count);
+  }
+
+  private shouldBlockAntiWipe(tableName: string, incomingRows: any[], forceTruncate?: boolean): { blocked: boolean; reason?: string } {
+    if (forceTruncate) return { blocked: false };
+    const key = String(tableName || '').trim().toUpperCase();
+    const remoteCount = this.remoteRowCounts.get(key) || 0;
+    const len = Array.isArray(incomingRows) ? incomingRows.length : 0;
+    if (len === 0 && remoteCount >= 2) {
+      return {
+        blocked: true,
+        reason: `Proteksi Anti-Hapus Client: Data kiriman ${key} kosong (0 baris), padahal Spreadsheet memiliki ${remoteCount} baris.`
+      };
+    }
+    if (remoteCount >= 5 && len < Math.floor(remoteCount * 0.8)) {
+      return {
+        blocked: true,
+        reason: `Proteksi Anti-Hapus Client: Penurunan >20% terdeteksi pada ${key} (${len} baris vs ${remoteCount} baris di Spreadsheet).`
+      };
+    }
+    return { blocked: false };
+  }
+
   public async flushQueue() {
     if (this.isSyncing || this.queue.size === 0) return;
 
@@ -773,15 +802,27 @@ class AutoSyncEngine {
         useStore.getState().settings
       );
 
-      // Proteksi Anti-Hapus & Anti-Kosong: Filter hanya tabel yang memiliki baris lokal > 0
+      // Proteksi Anti-Hapus & Anti-Kosong: Filter hanya tabel yang memiliki baris lokal > 0 & tidak melanggar batas penurunan >20%
       const safeTablesToSync = tablesToSync.filter(tbl => {
         const rows = allAppData[tbl];
-        return Array.isArray(rows) && rows.length > 0;
+        if (!Array.isArray(rows) || rows.length === 0) return false;
+        const guard = this.shouldBlockAntiWipe(tbl, rows, false);
+        if (guard.blocked) {
+          console.warn('[AutoSync Anti-Wipe Guard]:', guard.reason);
+          addSyncDiagnosticLog({
+            action: 'PUSH',
+            status: 'WARNING',
+            table: tbl,
+            message: guard.reason || `Push ${tbl} diblokir proteksi anti-hapus.`
+          });
+          return false;
+        }
+        return true;
       });
 
       if (safeTablesToSync.length === 0) {
-        console.info('[AutoSync] Queue dibatalkan karena tidak ada data lokal untuk dipush (proteksi sheet kosong aktif).');
-        this.broadcastStatus('idle', 'Auto-Sync: Data lokal kosong, push dibatalkan untuk melindungi Spreadsheet.');
+        console.info('[AutoSync] Queue dibatalkan oleh proteksi anti-kosong / anti-hapus Spreadsheet.');
+        this.broadcastStatus('idle', 'Auto-Sync: Data kiriman kosong atau terproteksi anti-hapus untuk melindungi Spreadsheet.');
         return;
       }
 
@@ -929,6 +970,12 @@ class AutoSyncEngine {
           console.warn(`[AutoSync] Melewati tabel '${tbl}' karena data kiriman kosong (proteksi anti-kosong Spreadsheet aktif).`);
           continue;
         }
+        const guard = this.shouldBlockAntiWipe(tbl, rows, forceTruncate);
+        if (guard.blocked) {
+          console.warn('[pushSpecificTables Anti-Wipe Guard]:', guard.reason);
+          softWarnings.push(guard.reason || `Push ${tbl} diblokir proteksi anti-hapus.`);
+          continue;
+        }
         totalSynced += rows.length;
         syncedTables.push(tbl);
         const res = await fetchFromGAS(scriptUrl, {
@@ -939,6 +986,9 @@ class AutoSyncEngine {
           forceTruncate,
           forceWipeEmpty: forceTruncate
         });
+        if (!res || res.success !== false) {
+          this.setRemoteRowCount(tbl, rows.length);
+        }
 
         // If forceTruncate was sent with 0 rows and remote GAS returned 'skipped'
         // (either sheet is already empty <=1 row OR older GAS Web App deployment),
@@ -1041,7 +1091,7 @@ class AutoSyncEngine {
     this.autoPullTimer = setInterval(() => {
       // Hanya lakukan background pull jika tidak ada antrean perubahan lokal yang belum terkirim
       if (this.queue.size === 0) {
-        this.pullAndApplyAllSheets({ silent: true });
+        this.pullAndApplyAllSheets({ silent: true, lite: true });
       }
     }, intervalMs);
 
@@ -1049,7 +1099,7 @@ class AutoSyncEngine {
     const handleFocusOrVisible = () => {
       const now = Date.now();
       if (now - this.lastPullTime > 300000 && this.queue.size === 0) {
-        this.pullAndApplyAllSheets({ silent: true });
+        this.pullAndApplyAllSheets({ silent: true, lite: true });
       }
     };
 
@@ -1062,11 +1112,16 @@ class AutoSyncEngine {
   }
 
   /**
-   * Pull all 88 tables from Google Spreadsheet via GAS and immediately update local DB & Store
+   * Pull all master tables from Google Spreadsheet via GAS and immediately update local DB & Store
    */
-  public async pullAndApplyAllSheets(options?: { silent?: boolean; force?: boolean; bypassLocalProtect?: boolean }): Promise<{ success: boolean; message: string }> {
+  public async pullAndApplyAllSheets(options?: { silent?: boolean; force?: boolean; bypassLocalProtect?: boolean; lite?: boolean }): Promise<{ success: boolean; message: string }> {
     if (!this.autoSyncEnabled && !options?.force) {
       return { success: false, message: 'Auto-Sync sedang dinonaktifkan.' };
+    }
+
+    // Cooldown guard: cegah double-pull identik dalam 60 detik bila tidak dipaksa
+    if (!options?.force && this.lastPullTime > 0 && Date.now() - this.lastPullTime < 60000) {
+      return { success: true, message: 'Data sudah baru disinkronkan.' };
     }
 
     // Guard: Prevent concurrent pulls
@@ -1105,7 +1160,47 @@ class AutoSyncEngine {
         this.broadcastStatus('syncing', 'Memeriksa pembaruan data dari Google Spreadsheet...');
       }
 
-      const res = await pullAllSheetsFromGas(scriptUrl, { force: options?.force });
+      const storeState = useStore.getState();
+      const rawRoleId = (typeof window !== 'undefined'
+        ? (sessionStorage.getItem('current_active_role_id') || localStorage.getItem('current_active_role_id') || '')
+        : '').toUpperCase();
+      let res: any;
+
+      if (options?.lite && !storeState.isAuthenticated) {
+        res = await pullSpecificSheetsBatch(
+          [
+            'SISWA', 'GURU', 'USERS', 'ROLE', 'HAK_AKSES', 'SETTING', 'FORM_FIELDS',
+            'MADING_BERITA', 'AGENDA', 'EKSKUL', 'WEB_GALLERY', 'WEB_DOWNLOADS',
+            'WEB_FAQ', 'STRUKTUR_ORGANISASI', 'KALENDER_KEGIATAN', 'SPMB_PENDAFTAR'
+          ],
+          { force: options?.force }
+        );
+      } else if (options?.lite && rawRoleId === 'RL-027') {
+        res = await pullSpecificSheetsBatch(
+          [
+            'SISWA', 'GURU', 'KELAS', 'SETTING', 'ABSENSI', 'PERIZINAN',
+            'PEMBAYARAN', 'TAGIHAN', 'INVOICE', 'TABUNGAN', 'BIAYA',
+            'UJIAN', 'HASIL_UJIAN', 'TUGAS', 'PENGUMPULAN_TUGAS',
+            'NILAI', 'RAPOR', 'BERKAS_RAPOR', 'SPMB_PENDAFTAR', 'PENGUMUMAN'
+          ],
+          { force: options?.force }
+        );
+      } else if (options?.lite && rawRoleId === 'RL-026') {
+        res = await pullSpecificSheetsBatch(
+          [
+            'SISWA', 'GURU', 'KELAS', 'MAPEL', 'SETTING', 'ABSENSI', 'PERIZINAN',
+            'PEMBAYARAN', 'TAGIHAN', 'INVOICE', 'TABUNGAN', 'BIAYA',
+            'UJIAN', 'CBT_UJIAN', 'TOKEN', 'CBT_TOKEN', 'BANK_SOAL', 'SOAL',
+            'HASIL_UJIAN', 'LOG_UJIAN', 'DRAFT_JAWABAN',
+            'TUGAS', 'PENGUMPULAN_TUGAS', 'MATERI', 'NILAI', 'RAPOR', 'BERKAS_RAPOR',
+            'BIMBINGAN', 'PELANGGARAN', 'PRESTASI_SISWA', 'JADWAL',
+            'MADING_BERITA', 'AGENDA', 'PENGUMUMAN'
+          ],
+          { force: options?.force }
+        );
+      } else {
+        res = await pullAllSheetsFromGas(scriptUrl, { force: options?.force, lite: options?.lite });
+      }
       const durationMs = Date.now() - startTime;
 
       if (res && res.success && res.data && typeof res.data === 'object') {
@@ -1115,22 +1210,23 @@ class AutoSyncEngine {
           bypassLocalProtect: options?.bypassLocalProtect
         });
 
+        const totalMasterCount = MASTER_TABLES_151.length;
         this.lastSyncedAt = new Date().toLocaleTimeString('id-ID');
         this.lastSyncedTable = totalTablesUpdated > 0 
-          ? `Semua (${totalTablesUpdated} Tabel Terisi / 88 Master)` 
-          : 'Semua (88 Tabel Master)';
+          ? `Semua (${totalTablesUpdated} Tabel Terisi / ${totalMasterCount} Master)` 
+          : `Semua (${totalMasterCount} Tabel Master)`;
         useStore.getState().setLastSyncedAt(this.lastSyncedAt);
 
         addSyncDiagnosticLog({
           action: 'PULL',
           status: 'SUCCESS',
           table: this.lastSyncedTable,
-          message: `Berhasil sinkronisasi dari Google Spreadsheet (${totalTablesUpdated} tabel aktif, ${durationMs}ms)`,
+          message: `Berhasil sinkronisasi dari Google Spreadsheet (${totalTablesUpdated} tabel aktif / ${totalMasterCount} Master, ${durationMs}ms)`,
           durationMs
         });
 
         if (!options?.silent) {
-          this.broadcastStatus('success', `✅ Berhasil sinkronisasi otomatis dari Google Spreadsheet (${totalTablesUpdated} Tabel aktif diperbarui / 88 Master)!`);
+          this.broadcastStatus('success', `✅ Berhasil sinkronisasi otomatis dari Google Spreadsheet (${totalTablesUpdated} Tabel aktif diperbarui / ${totalMasterCount} Master)!`);
         }
 
         return { success: true, message: `Berhasil memperbarui ${totalTablesUpdated} tabel dari Spreadsheet.` };
@@ -1189,6 +1285,15 @@ class AutoSyncEngine {
     const bypassLocalProtect = Boolean(options?.bypassLocalProtect);
     const storeState = useStore.getState();
 
+    // Catat jumlah baris aktual di Spreadsheet/Supabase untuk seluruh tabel demi proteksi anti-wipe
+    if (sheetMap && typeof sheetMap === 'object') {
+      Object.entries(sheetMap).forEach(([k, rows]) => {
+        if (Array.isArray(rows)) {
+          this.setRemoteRowCount(k, rows.length);
+        }
+      });
+    }
+
     // 1. SISWA
     const remoteSiswa = sheetMap.SISWA || sheetMap.siswa;
     const remoteBerkasSiswaInit = sheetMap.BERKAS_SISWA || sheetMap.berkas_siswa;
@@ -1199,7 +1304,6 @@ class AutoSyncEngine {
     const remoteBerkasRaporInit = sheetMap.BERKAS_RAPOR || sheetMap.berkas_rapor;
     if (Array.isArray(remoteBerkasRaporInit)) {
       db.set('berkas_rapor', remoteBerkasRaporInit, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'berkas_rapor', skipPush: true } }));
       updatedCount++;
     }
     if (Array.isArray(remoteSiswa)) {
@@ -1578,20 +1682,6 @@ class AutoSyncEngine {
               detail: { tahunPelajaran: updated.tahunPelajaran, semester: updated.semester }
             }));
           }
-          if (hasKbmUpdates) {
-            window.dispatchEvent(new CustomEvent('erp-db-updated', {
-              detail: { key: 'kbm_effective_days_monthly', skipPush: true }
-            }));
-            window.dispatchEvent(new CustomEvent('erp-db-updated', {
-              detail: { key: 'kbm_meeting_dates_monthly', skipPush: true }
-            }));
-          }
-          window.dispatchEvent(new CustomEvent('erp-db-updated', {
-            detail: { key: 'settings', skipPush: true }
-          }));
-          window.dispatchEvent(new CustomEvent('erp-db-updated', {
-            detail: { key: 'profil_sekolah', skipPush: true }
-          }));
         }
         updatedCount++;
       }
@@ -1722,14 +1812,6 @@ class AutoSyncEngine {
         db.set('TABUNGAN', [], { skipPush: true });
         updatedCount++;
       }
-    }
-
-    if (remoteBiaya || remoteTagihan || remotePembayaran || remoteTabungan) {
-      setTimeout(() => {
-        try {
-          window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'keuangan_all', skipPush: true } }));
-        } catch {}
-      }, 50);
     }
 
     const remoteKas = sheetMap.KAS || sheetMap.kas;
@@ -2037,14 +2119,12 @@ class AutoSyncEngine {
 
       db.set('cbt_exams', mergedUjian, { skipPush: true });
       db.set('ujian_cbt', mergedUjian, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'ujian_cbt', skipPush: true } }));
       updatedCount++;
     } else if (hasRemoteUjianSheet && remoteUjian.length === 0) {
       db.set('cbt_exams', [], { skipPush: true });
       db.set('ujian_cbt', [], { skipPush: true });
       db.set('cbt_schedules', [], { skipPush: true });
       db.set('jadwal_ujian', [], { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'ujian_cbt', skipPush: true } }));
       updatedCount++;
     }
 
@@ -2056,7 +2136,6 @@ class AutoSyncEngine {
       const normalizedToken = remoteToken.length > 0 ? deduplicateTokens(remoteToken) : [];
       db.set('cbt_tokens', normalizedToken, { skipPush: true });
       db.set('cbt_token_history', normalizedToken, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'cbt_token_history', skipPush: true } }));
       updatedCount++;
     }
 
@@ -2065,13 +2144,11 @@ class AutoSyncEngine {
         db.set('cbt_exam_questions', remoteSoal, { skipPush: true });
         db.set('soal', remoteSoal, { skipPush: true });
         db.set('SOAL', remoteSoal, { skipPush: true });
-        window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'cbt_exam_questions', skipPush: true } }));
         updatedCount++;
       } else {
         db.set('cbt_exam_questions', [], { skipPush: true });
         db.set('soal', [], { skipPush: true });
         db.set('SOAL', [], { skipPush: true });
-        window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'cbt_exam_questions', skipPush: true } }));
         updatedCount++;
       }
     }
@@ -2080,7 +2157,6 @@ class AutoSyncEngine {
     if (Array.isArray(remoteJawaban)) {
       db.set('cbt_answers', remoteJawaban, { skipPush: true });
       db.set('jawaban_ujian', remoteJawaban, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'cbt_answers', skipPush: true } }));
       updatedCount++;
     }
 
@@ -2117,7 +2193,6 @@ class AutoSyncEngine {
       const dedupedLogs = Array.from(logMap.values());
       db.set('exam_logs', dedupedLogs, { skipPush: true });
       db.set('cbt_proktor_logs', dedupedLogs, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'exam_logs', skipPush: true } }));
       updatedCount++;
     }
 
@@ -2127,7 +2202,6 @@ class AutoSyncEngine {
       db.set('cbt_results', mergedHasilUjian, { skipPush: true });
       db.set('cbt_exam_results', mergedHasilUjian, { skipPush: true });
       db.set('hasil_ujian', mergedHasilUjian, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'cbt_exam_results', skipPush: true } }));
       updatedCount++;
     }
 
@@ -2160,7 +2234,6 @@ class AutoSyncEngine {
         };
       });
       db.set('rapor_pendidikan_list', normalizedRapor, { skipPush: true });
-      window.dispatchEvent(new CustomEvent('erp-db-updated', { detail: { key: 'rapor_pendidikan_list' } }));
       updatedCount++;
     } else if (Array.isArray(remoteRaporPendidikan) && remoteRaporPendidikan.length === 0) {
       db.set('rapor_pendidikan_list', [], { skipPush: true });
@@ -2245,8 +2318,8 @@ class AutoSyncEngine {
     // 12b. TUGAS & PENGUMPULAN TUGAS
     const remoteTugas = sheetMap.TUGAS || sheetMap.tugas;
     if (Array.isArray(remoteTugas) && remoteTugas.length > 0) {
-      const formattedTugas = remoteTugas.map((t: any) => ({
-        id: t.TugasID || t.id || `TGS-${Math.floor(1000 + Math.random() * 9000)}`,
+      const formattedTugas = remoteTugas.map((t: any, idx: number) => ({
+        id: t.TugasID || t.id || `TGS-${String(t.Mapel || 'UMM').replace(/\W+/g, '').slice(0, 4).toUpperCase()}-${idx + 1}`,
         judul: t.Judul || t.judul || 'Tugas KBM',
         mapel: t.Mapel || t.mapel || 'Umum',
         kelas: t.Kelas || t.kelas || '4A',
@@ -2272,24 +2345,43 @@ class AutoSyncEngine {
     }
 
     const remotePengumpulan = sheetMap.PENGUMPULAN_TUGAS || sheetMap.pengumpulan_tugas;
-    if (Array.isArray(remotePengumpulan) && remotePengumpulan.length > 0) {
-      const formattedSubs = remotePengumpulan.map((p: any) => ({
-        tugasId: p.TugasID || p.tugasId || '',
-        studentId: p.SiswaID || p.studentId || '',
-        studentName: p.NamaSiswa || p.studentName || 'Siswa',
-        nisn: p.NISN || p.nisn || '-',
-        kelas: p.Kelas || p.kelas || '',
-        status: p.Status || p.status || 'Belum Mengumpulkan',
-        nilai: p.Nilai !== undefined && p.Nilai !== '' && p.Nilai !== null ? Number(p.Nilai) : null,
-        catatanGuru: p.CatatanGuru || p.catatanGuru || '',
-        submittedAt: p.WaktuKumpul || p.submittedAt || ''
-      }));
-      db.set('hasil_tugas_kbm', formattedSubs, { skipPush: true });
-      db.set('assignment_submissions', formattedSubs, { skipPush: true });
-      updatedCount++;
-    } else if (Array.isArray(remotePengumpulan) && remotePengumpulan.length === 0) {
-      db.set('hasil_tugas_kbm', [], { skipPush: true });
-      db.set('assignment_submissions', [], { skipPush: true });
+    if (Array.isArray(remotePengumpulan)) {
+      const formattedSubs = remotePengumpulan.map((p: any) => {
+        const rawScore = p.NilaiAkhir ?? p.nilaiAkhir ?? p.Nilai ?? p.nilai;
+        const parsedScore = rawScore !== undefined && rawScore !== '' && rawScore !== null && !Number.isNaN(Number(rawScore))
+          ? Number(rawScore)
+          : null;
+        return {
+          ...p,
+          PengumpulanID: p.PengumpulanID || p.id || '',
+          TugasID: p.TugasID || p.tugasId || '',
+          tugasId: p.TugasID || p.tugasId || '',
+          KodeSubTugas: p.KodeSubTugas || p.kodeSubTugas || p.TugasID || p.tugasId || '',
+          kodeSubTugas: p.KodeSubTugas || p.kodeSubTugas || p.TugasID || p.tugasId || '',
+          SiswaID: p.SiswaID || p.siswaId || p.studentId || '',
+          studentId: p.SiswaID || p.siswaId || p.studentId || '',
+          NamaSiswa: p.NamaSiswa || p.namaSiswa || p.studentName || 'Siswa',
+          studentName: p.NamaSiswa || p.namaSiswa || p.studentName || 'Siswa',
+          NISN: p.NISN || p.nisn || '-',
+          nisn: p.NISN || p.nisn || '-',
+          Kelas: p.Kelas || p.kelas || '',
+          kelas: p.Kelas || p.kelas || '',
+          Status: p.Status || p.status || (parsedScore !== null ? 'SELESAI' : 'Belum Mengumpulkan'),
+          status: p.Status || p.status || (parsedScore !== null ? 'SELESAI' : 'Belum Mengumpulkan'),
+          NilaiAkhir: parsedScore,
+          nilai: parsedScore,
+          SkorEsai: p.SkorEsai ?? p.skorEsai ?? null,
+          StatusPenilaianEsai: p.StatusPenilaianEsai || p.statusPenilaianEsai || '',
+          AlasanNilaiAi: p.AlasanNilaiAi || p.alasanNilaiAi || '',
+          catatanGuru: p.AlasanNilaiAi || p.alasanNilaiAi || p.CatatanGuru || p.catatanGuru || '',
+          WaktuKumpul: p.WaktuKumpul || p.submittedAt || '',
+          submittedAt: p.WaktuKumpul || p.submittedAt || ''
+        };
+      });
+      const mergedSubs = mergeRemoteWithLocalPenugasanResults(formattedSubs);
+      db.set('PENGUMPULAN_TUGAS', mergedSubs, { skipPush: true });
+      db.set('hasil_tugas_kbm', mergedSubs, { skipPush: true });
+      db.set('assignment_submissions', mergedSubs, { skipPush: true });
       updatedCount++;
     }
 
@@ -2597,11 +2689,11 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
       pullSpecificSheetFromGas('SISWA', gasUrl)
     ]);
 
-    // Handle SISWA (100% Sumber dari Google Spreadsheet)
     if (resSiswa.success && Array.isArray(resSiswa.data)) {
+      autoSyncEngine.setRemoteRowCount('SISWA', resSiswa.data.length);
       const cleanedSiswa = resSiswa.data
         .map(cleanStudentClass)
-        .filter(s => s && s.name && s.name.trim().length > 0 && s.name !== '-' && s.name !== 'undefined');
+        .filter(s => s && ((s.name && s.name.trim().length > 0 && s.name !== '-' && s.name !== 'undefined') || s.nopdkt || s.nisn));
       useStore.getState().setStudents(cleanedSiswa);
       db.set('students', cleanedSiswa, { skipPush: true });
       db.set('siswa', cleanedSiswa, { skipPush: true });
@@ -2612,6 +2704,7 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
     }
 
     if (resBiaya.success && Array.isArray(resBiaya.data)) {
+      autoSyncEngine.setRemoteRowCount('BIAYA', resBiaya.data.length);
       if (resBiaya.data.length > 0) {
         const normalizedBiaya = resBiaya.data.map((r, i) => normalizeBiayaRow(r, i));
         db.set('keuangan_biaya', normalizedBiaya, { skipPush: true });
@@ -2627,6 +2720,7 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
     const allStudentsPull = useStore.getState().students || [];
 
     if (resTagihan.success && Array.isArray(resTagihan.data)) {
+      autoSyncEngine.setRemoteRowCount('TAGIHAN', resTagihan.data.length);
       if (resTagihan.data.length > 0) {
         const normalizedTagihan = deduplicateTagihanList(resTagihan.data.map((r, i) => normalizeTagihanRow(r, i, allStudentsPull)));
         db.set('keuangan_tagihan', normalizedTagihan, { skipPush: true });
@@ -2642,6 +2736,8 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
     const hasPembayaranSuccess = resPembayaran.success && Array.isArray(resPembayaran.data);
     const hasInvoiceSuccess = resInvoice.success && Array.isArray(resInvoice.data);
     if (hasPembayaranSuccess || hasInvoiceSuccess) {
+      if (hasPembayaranSuccess) autoSyncEngine.setRemoteRowCount('PEMBAYARAN', resPembayaran.data!.length);
+      if (hasInvoiceSuccess) autoSyncEngine.setRemoteRowCount('INVOICE', resInvoice.data!.length);
       const combinedRaw = [
         ...(hasPembayaranSuccess ? resPembayaran.data! : []),
         ...(hasInvoiceSuccess ? resInvoice.data! : [])
@@ -2664,6 +2760,7 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
     }
 
     if (resTabungan.success && Array.isArray(resTabungan.data)) {
+      autoSyncEngine.setRemoteRowCount('TABUNGAN', resTabungan.data.length);
       if (resTabungan.data.length > 0) {
         const normalizedTabungan = deduplicateTabunganList(resTabungan.data.map((r, i) => normalizeTabunganRow(r, i, allStudentsPull)));
         db.set('keuangan_tabungan', normalizedTabungan, { skipPush: true });
@@ -2677,6 +2774,7 @@ export async function pullFinanceSheetsFromGas(): Promise<{ success: boolean; me
     }
 
     if (resKas.success && Array.isArray(resKas.data)) {
+      autoSyncEngine.setRemoteRowCount('KAS', resKas.data.length);
       if (resKas.data.length > 0) {
         const normalizedKas = deduplicateKasList(resKas.data);
         db.set('keuangan_kas', normalizedKas, { skipPush: true });

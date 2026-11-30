@@ -99,7 +99,7 @@ import SpreadsheetMasterHubModal from './components/common/SpreadsheetMasterHubM
 const StrukturOrganisasiView = lazyWithRetry(() => import('./components/modules/StrukturOrganisasiView'));
 import { autoSyncEngine } from './data/autoSyncEngine';
 import { syncCoreSpreadsheetData } from './utils/coreDataSync';
-import { saveStoredGasUrl } from './utils/gasSync';
+import { saveStoredGasUrl, pullSpecificSheetsBatch } from './utils/gasSync';
 import { normalizeProductionGasUrl } from './data/config';
 
 type TabType = string;
@@ -305,10 +305,33 @@ function App() {
     // Start autoSyncEngine to monitor all database mutations
     autoSyncEngine.init();
 
-    // Immediately fetch core real data from Google Spreadsheet & pull all sheets (sharing server RAM cache so >10 concurrent students don't trigger cache stampedes)
-    syncCoreSpreadsheetData({ force: false })
-      .then(() => autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false }))
-      .catch(() => {});
+    // Sinkronisasi awal cerdas:
+    // - Belum login (Portal Publik / Halaman Login): hanya tarik tabel ringan publik & auth (~200KB gzipped) agar tidak mengunduh 28MB di awal.
+    // - Sudah login: tarik 9 tabel inti dulu agar UI langsung siap (<400ms), lalu jalankan lite-sync tabel lainnya di background.
+    if (!useStore.getState().isAuthenticated) {
+      const publicAndAuthSheets = [
+        'SISWA', 'GURU', 'USERS', 'ROLE', 'HAK_AKSES', 'SETTING', 'FORM_FIELDS',
+        'MADING_BERITA', 'AGENDA', 'EKSKUL', 'WEB_GALLERY', 'WEB_DOWNLOADS',
+        'WEB_FAQ', 'STRUKTUR_ORGANISASI', 'KALENDER_KEGIATAN', 'SPMB_PENDAFTAR'
+      ];
+      pullSpecificSheetsBatch(publicAndAuthSheets)
+        .then((res) => {
+          if (res?.success && res.data) {
+            autoSyncEngine.applyRemoteSheetsData(res.data);
+          }
+        })
+        .catch(() => {});
+    } else {
+      syncCoreSpreadsheetData({ force: false })
+        .then(() => {
+          setTimeout(() => {
+            if (isMounted) {
+              autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false, lite: true }).catch(() => {});
+            }
+          }, 800);
+        })
+        .catch(() => {});
+    }
 
     // Listen for autoSyncEngine events
     const handleAutoSyncUpdate = (e: any) => {
@@ -358,15 +381,24 @@ function App() {
     };
   }, [setSettings, setIsSyncingGlobal, setLastSyncedAt, navigateToTab]);
 
-  // Initial background sync check on login (respects 5-min freshness cache to avoid duplicate startup/login storms)
+  // Initial background sync check on login (respects freshness cache & avoids heavy double-pulls)
   useEffect(() => {
     if (!isAuthenticated) return;
 
+    let cancelled = false;
     syncCoreSpreadsheetData({ force: false })
-      .then(() => autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false }))
+      .then(() => {
+        setTimeout(() => {
+          if (!cancelled) {
+            autoSyncEngine.pullAndApplyAllSheets({ silent: true, force: false, lite: true }).catch(() => {});
+          }
+        }, 600);
+      })
       .catch(() => {});
 
-    return () => {};
+    return () => {
+      cancelled = true;
+    };
   }, [isAuthenticated, settings.scriptUrl]);
 
   // Auto-switch tab if current tab is not accessible for the active role

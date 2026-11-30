@@ -112,13 +112,72 @@ export function smartMergeDbData(prevLocal: Record<string, any[]>, newRemote: Re
 let inFlightPullAllPromise: Promise<{ success: boolean; data?: Record<string, any[]>; message: string }> | null = null;
 const inFlightSheetPullMap = new Map<string, Promise<{ success: boolean; data?: any[]; message: string }>>();
 
+const inFlightBatchPullMap = new Map<string, Promise<{ success: boolean; data?: Record<string, any[]>; message: string }>>();
+
+/**
+ * Tarik batch sheet tertentu saja secara langsung melalui /api/sync-sheets (jauh lebih ringan & cepat dibanding /api/sync-all-sheets)
+ */
+export async function pullSpecificSheetsBatch(
+  sheetNames: string[],
+  options?: { force?: boolean }
+): Promise<{ success: boolean; data?: Record<string, any[]>; message: string }> {
+  const cleanNames = Array.from(new Set((sheetNames || []).map((s) => s.trim().toUpperCase()).filter(Boolean)));
+  if (cleanNames.length === 0) {
+    return { success: false, message: 'Daftar sheet kosong.' };
+  }
+
+  const isGasIframe =
+    typeof window !== 'undefined' &&
+    (Boolean((window as any).google?.script?.run) ||
+      window.location.hostname.includes('googleusercontent.com') ||
+      window.location.hostname.includes('script.google.com'));
+  if (isGasIframe) {
+    return { success: false, message: 'Batch endpoint tidak tersedia di iframe GAS.' };
+  }
+
+  const batchKey = `${cleanNames.join(',')}:${options?.force ? 'force' : 'normal'}`;
+  const existing = inFlightBatchPullMap.get(batchKey);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const qs = new URLSearchParams({
+        sheets: cleanNames.join(','),
+        t: String(Date.now())
+      });
+      if (options?.force) qs.set('force', 'true');
+      const res = await fetch(`/api/sync-sheets?${qs.toString()}`);
+      if (!res.ok) {
+        return { success: false, message: `HTTP ${res.status} saat menarik batch sheet.` };
+      }
+      const json = await res.json();
+      const extracted = extractSheetMap(json);
+      if (json && json.success && Object.keys(extracted).length > 0) {
+        return {
+          success: true,
+          data: extracted,
+          message: `✓ Berhasil menarik ${cleanNames.length} sheet inti (${json.source || 'server'})!`
+        };
+      }
+      return { success: false, message: 'Data batch sheet kosong.' };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Gagal menghubungi /api/sync-sheets.' };
+    } finally {
+      inFlightBatchPullMap.delete(batchKey);
+    }
+  })();
+
+  inFlightBatchPullMap.set(batchKey, promise);
+  return promise;
+}
+
 /**
  * Memanggil GET_ALL_SHEETS secara berjenjang (Server CSV Cache/Fast -> Server Proxy -> JSONP Fallback)
  * sehingga tidak membanjiri jaringan dengan 4 request besar sekaligus.
  */
 export async function pullAllSheetsFromGas(
   gasUrl?: string,
-  options?: { force?: boolean }
+  options?: { force?: boolean; lite?: boolean }
 ): Promise<{ success: boolean; data?: Record<string, any[]>; message: string }> {
   if (inFlightPullAllPromise) {
     return inFlightPullAllPromise;
@@ -128,6 +187,7 @@ export async function pullAllSheetsFromGas(
     let url = (gasUrl?.trim() || getStoredGasUrl()).trim();
     const timestamp = Date.now();
     const forceQuery = options?.force ? '&force=true' : '';
+    const liteQuery = options?.lite ? '&lite=true' : '';
 
     const isGasIframe =
       typeof window !== 'undefined' &&
@@ -135,10 +195,10 @@ export async function pullAllSheetsFromGas(
         window.location.hostname.includes('googleusercontent.com') ||
         window.location.hostname.includes('script.google.com'));
 
-    // Method 0: Ultra-Fast Server Direct Sync (Reads all sheets via cached/concurrent CSV exports)
+    // Method 0: Ultra-Fast Server Direct Sync (Reads all sheets via Supabase / cached CSV exports)
     if (!isGasIframe) {
       try {
-        const fastRes = await fetch(`/api/sync-all-sheets?t=${timestamp}${forceQuery}`);
+        const fastRes = await fetch(`/api/sync-all-sheets?t=${timestamp}${forceQuery}${liteQuery}`);
         if (fastRes.ok) {
           const fastJson = await fastRes.json();
           const extracted = extractSheetMap(fastJson);

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { db } from '../../data/db';
 import { AuditLogItem, ensureAuditLogSeedData } from '../../data/auditSeed';
 import { 
@@ -20,9 +20,28 @@ export default function LogAuditDigitalTab() {
     return db.get<AuditLogItem>('audit_logs') || [];
   });
 
+  const fetchRemoteAuditLogs = async (force = false) => {
+    try {
+      const res = await fetch(`/api/sheet-data/AUDIT_LOG${force ? '?force=true' : ''}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (Array.isArray(json?.data)) {
+        db.set('audit_logs', json.data, { skipPush: true });
+        setLogs(json.data);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!logs || logs.length === 0) {
+      fetchRemoteAuditLogs(false);
+    }
+  }, []);
+
   const refreshLogs = () => {
     const fromDb = db.get<AuditLogItem>('audit_logs') || [];
     setLogs(fromDb);
+    fetchRemoteAuditLogs(true);
   };
 
   const filteredLogs = useMemo(() => {

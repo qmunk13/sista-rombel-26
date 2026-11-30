@@ -3,6 +3,7 @@ import http from "http";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { PDFDocument } from "pdf-lib";
@@ -201,6 +202,31 @@ function pickAvailableCandidateModels(preferred: string[] = DEFAULT_GEMINI_CANDI
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
+app.use("/api", (req, res, next) => {
+  const acceptEnc = String(req.headers["accept-encoding"] || "");
+  if (!acceptEnc.includes("gzip")) return next();
+  const origJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    if (res.headersSent) return res;
+    const jsonStr = JSON.stringify(body);
+    if (jsonStr.length < 1536) {
+      return origJson(body);
+    }
+    zlib.gzip(Buffer.from(jsonStr, "utf8"), { level: 6 }, (err, compressed) => {
+      if (err || res.headersSent) {
+        if (!res.headersSent) return origJson(body);
+        return;
+      }
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("Content-Length", String(compressed.length));
+      res.end(compressed);
+    });
+    return res;
+  }) as any;
+  next();
+});
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (err && (err.type === "entity.too.large" || err.status === 413)) {
     return res.status(413).json({
@@ -660,7 +686,7 @@ export function getSupabasePgPool(): Pool | null {
     cachedSupabasePgPool = new Pool({
       connectionString: config.dbUrl,
       ssl: { rejectUnauthorized: false },
-      max: 10,
+      max: 25,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000
     });
@@ -916,6 +942,9 @@ async function ensureSupabaseMirrorReady(forceProbe = false): Promise<boolean> {
       );
       await pgPool.query(
         `CREATE INDEX IF NOT EXISTS idx_erp_sheet_name ON "${safeSchema}"."erp_sheet_records" (sheet_name)`
+      );
+      await pgPool.query(
+        `CREATE INDEX IF NOT EXISTS idx_erp_sheet_name_updated ON "${safeSchema}"."erp_sheet_records" (sheet_name, updated_at ASC)`
       );
       supabaseMirrorState.tableReady = true;
       supabaseMirrorState.lastError = null;
@@ -1409,7 +1438,112 @@ async function readSheetFromSupabase(
   }
 }
 
-async function readAllSheetsFromSupabase(): Promise<{
+async function readMultipleSheetsFromSupabase(
+  sheetNames: string[]
+): Promise<{
+  sheetMap: Record<string, any[]>;
+  foundSheets: Set<string>;
+  emptyMarkedSheets: Set<string>;
+  via: "pg" | "rest";
+} | null> {
+  try {
+    const ready = await ensureSupabaseMirrorReady();
+    if (!ready) return null;
+
+    const cleanRequested = Array.from(new Set((sheetNames || []).map((s) => resolveCanonicalSheetName(s)).filter(Boolean)));
+    if (cleanRequested.length === 0) return null;
+
+    const { config } = resolveSupabaseRuntimeConfig();
+    const safeSchema = sanitizeSafeSchemaName(config.schemaName);
+    const allLookupVariants = Array.from(
+      new Set(cleanRequested.flatMap((s) => resolveSheetLookupVariants(s)))
+    );
+    const emptyRecIds = cleanRequested.map((s) => `EMPTY:${s.toUpperCase()}`);
+
+    const sheetMap: Record<string, any[]> = {};
+    const foundSheets = new Set<string>();
+    const emptyMarkedSheets = new Set<string>();
+
+    const addRow = (rawSheetName: string, payload: any) => {
+      if (rawSheetName === "__SHEET_META__") {
+        const emptyName = String(payload?.canonicalSheet || payload?.sheetName || "").trim();
+        if (emptyName && payload?.empty) {
+          const upper = emptyName.toUpperCase();
+          emptyMarkedSheets.add(upper);
+          foundSheets.add(upper);
+          if (!sheetMap[emptyName]) sheetMap[emptyName] = [];
+          if (!sheetMap[upper]) sheetMap[upper] = [];
+        }
+        return;
+      }
+      const canonical = resolveCanonicalSheetName(rawSheetName);
+      const upper = canonical.toUpperCase();
+      foundSheets.add(upper);
+      if (!sheetMap[canonical]) sheetMap[canonical] = [];
+      sheetMap[canonical].push(payload);
+      if (canonical !== upper) {
+        sheetMap[upper] = sheetMap[canonical];
+      }
+    };
+
+    const pgPool = getSupabasePgPool();
+    if (pgPool) {
+      const [rowsRes, metaRes] = await Promise.all([
+        pgPool.query(
+          `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = ANY($1::text[])`,
+          [allLookupVariants]
+        ),
+        pgPool.query(
+          `SELECT payload FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = '__SHEET_META__' AND record_id = ANY($1::text[])`,
+          [emptyRecIds]
+        )
+      ]);
+      for (const row of rowsRes.rows || []) {
+        if (row?.sheet_name && row?.payload) {
+          addRow(String(row.sheet_name), row.payload);
+        }
+      }
+      for (const mRow of metaRes.rows || []) {
+        if (mRow?.payload) {
+          addRow("__SHEET_META__", mRow.payload);
+        }
+      }
+      return { sheetMap, foundSheets, emptyMarkedSheets, via: "pg" };
+    }
+
+    const sbClient = getSupabaseAdminClient();
+    if (sbClient) {
+      await Promise.all(
+        cleanRequested.map(async (canonicalSheet) => {
+          const single = await readSheetFromSupabase(canonicalSheet);
+          if (single && (single.rows.length > 0 || single.emptyMarked)) {
+            const upper = canonicalSheet.toUpperCase();
+            foundSheets.add(upper);
+            if (single.emptyMarked && single.rows.length === 0) {
+              emptyMarkedSheets.add(upper);
+            }
+            sheetMap[canonicalSheet] = single.rows;
+            if (canonicalSheet !== upper) sheetMap[upper] = single.rows;
+          }
+        })
+      );
+      return { sheetMap, foundSheets, emptyMarkedSheets, via: "rest" };
+    }
+
+    return null;
+  } catch (err: any) {
+    const msg = err?.message || "";
+    if (/does not exist|relation .*erp_sheet_records|schema cache/i.test(msg)) {
+      supabaseMirrorState.tableReady = false;
+      supabaseMirrorState.lastError = msg;
+    }
+    return null;
+  }
+}
+
+async function readAllSheetsFromSupabase(options?: { excludeSheets?: string[] }): Promise<{
   sheetMap: Record<string, any[]>;
   sheetCount: number;
   totalRows: number;
@@ -1424,6 +1558,11 @@ async function readAllSheetsFromSupabase(): Promise<{
     const sheetMap: Record<string, any[]> = {};
     const emptyMarkedSheets = new Set<string>();
     let totalRows = 0;
+
+    const excludeSet = new Set(
+      (options?.excludeSheets || []).flatMap((s) => resolveSheetLookupVariants(s))
+    );
+    const excludeArr = Array.from(excludeSet);
 
     const addRowToSheetMap = (rawSheetName: string, payload: any) => {
       if (rawSheetName === "__SHEET_META__") {
@@ -1447,10 +1586,15 @@ async function readAllSheetsFromSupabase(): Promise<{
 
     const pgPool = getSupabasePgPool();
     if (pgPool) {
-      const qRes = await pgPool.query(
-        `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
-         ORDER BY sheet_name ASC, updated_at ASC`
-      );
+      const qRes = excludeArr.length > 0
+        ? await pgPool.query(
+            `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
+             WHERE NOT (sheet_name = ANY($1::text[]))`,
+            [excludeArr]
+          )
+        : await pgPool.query(
+            `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"`
+          );
       for (const row of qRes.rows || []) {
         if (row?.sheet_name && row?.payload) {
           addRowToSheetMap(String(row.sheet_name), row.payload);
@@ -1468,18 +1612,21 @@ async function readAllSheetsFromSupabase(): Promise<{
       let from = 0;
       const pageSize = 1000;
       while (true) {
-        const { data, error } = await sbClient
+        let query = sbClient
           .from("erp_sheet_records")
           .select("sheet_name, payload")
           .order("updated_at", { ascending: true })
           .range(from, from + pageSize - 1);
+        const { data, error } = await query;
         if (error) {
           throw new Error(error.message);
         }
         const page = data || [];
         for (const row of page) {
           if (row?.sheet_name && row?.payload) {
-            addRowToSheetMap(String(row.sheet_name), row.payload);
+            const sn = String(row.sheet_name);
+            if (excludeSet.has(sn) || excludeSet.has(sn.toUpperCase())) continue;
+            addRowToSheetMap(sn, row.payload);
           }
         }
         if (page.length < pageSize) break;
@@ -2037,12 +2184,12 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
       } catch {}
     }
 
-    const CRITICAL_MASTER_SHEETS = new Set(["KELAS", "JENJANG", "TAHUN_AJARAN", "TAHUNAJARAN", "SEMESTER", "SISWA", "GURU", "MAPEL", "BIAYA", "USERS"]);
     const isTableReplaceAction = ["sync", "SYNC", "syncData", "syncTable", "SYNC_DATA", "SYNC_TABLE", "SYNC_SHEET", "sync_table", "write_table", "db_import"].includes(parsedAction);
     const GAS_ONLY_ACTIONS = new Set([
       "upload", "UPLOAD", "uploadFile", "upload_pdf_drive",
       "RENAME_DRIVE_FILE", "GET_DRIVE_FILE_INFO", "LIST_DRIVE_FILES", "SCAN_DRIVE_FOLDER",
       "ping", "test", "GET_SHEET_GIDS", "resetDatabaseToProduction",
+      "ORGANIZE_SPREADSHEET", "organizeSpreadsheet", "organizeSpreadsheetStructure",
       "AUTO_POPULATE_ORTU_YATIM", "AUTO_POPULATE_KELURAHAN", "AUTO_POPULATE_DAPODIK",
       "SET_ACTIVE_TAHUN_AJARAN", "SET_ACTIVE_SEMESTER"
     ]);
@@ -2108,20 +2255,27 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
           if (sheetBundle) {
             let totalSynced = 0;
             const syncedTables: string[] = [];
+            const skippedTables: string[] = [];
             for (const [sName, sRows] of Object.entries(sheetBundle)) {
               if (!Array.isArray(sRows)) continue;
               const canon = resolveCanonicalSheetName(sName);
               const up = canon.toUpperCase();
+              const isForceTrunc = Boolean(parsedPayloadObj.forceTruncate || parsedPayloadObj.forceWipeEmpty);
+              let existingCount = 0;
               const existingCached = sheetDataCache.get(`${proxySsId}:${up}`)?.rows;
-              if (
-                CRITICAL_MASTER_SHEETS.has(up) &&
-                !parsedPayloadObj.forceTruncate &&
-                !parsedPayloadObj.forceWipeEmpty &&
-                Array.isArray(existingCached) &&
-                existingCached.length >= 3 &&
-                sRows.length <= Math.floor(existingCached.length * 0.5)
-              ) {
-                continue;
+              if (Array.isArray(existingCached)) {
+                existingCount = existingCached.length;
+              } else {
+                const existingSb = await readSheetFromSupabase(canon).catch(() => null);
+                if (existingSb && Array.isArray(existingSb.rows)) {
+                  existingCount = existingSb.rows.length;
+                }
+              }
+              if (!isForceTrunc) {
+                if ((existingCount >= 2 && sRows.length === 0) || (existingCount >= 5 && sRows.length < Math.floor(existingCount * 0.8))) {
+                  skippedTables.push(canon);
+                  continue;
+                }
               }
               await mirrorRecordsToSupabase(canon, sRows, { forceEvenIfStandby: true, replaceSheet: true });
               recentSheetUpdates.set(up, { rows: sRows, timestamp: Date.now() });
@@ -2136,6 +2290,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               status: "success",
               ok: true,
               syncedTablesCount: syncedTables.length,
+              skippedTables,
               totalRows: totalSynced,
               source: "supabase-primary",
               message: `MASS_SYNC_ALL (${syncedTables.length} tabel, ${totalSynced} baris) tersimpan di Supabase & antre backup ke Spreadsheet.`
@@ -2156,18 +2311,25 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
             const isAppendMode = Boolean(parsedPayloadObj.append || parsedPayloadObj.isAppend);
             const forceTruncate = Boolean(parsedPayloadObj.forceTruncate || parsedPayloadObj.forceWipeEmpty);
 
-            if (!isAppendMode && !forceTruncate && CRITICAL_MASTER_SHEETS.has(upperTbl)) {
+            if (!isAppendMode && !forceTruncate) {
               const existingSb = await readSheetFromSupabase(canonicalTbl);
               let existingCount = existingSb?.rows?.length || 0;
               if (existingCount === 0) {
                 const cached = proxySsId ? sheetDataCache.get(`${proxySsId}:${upperTbl}`) : undefined;
                 if (cached && Array.isArray(cached.rows)) existingCount = cached.rows.length;
               }
-              if (existingCount >= 3 && incomingRowsRaw.length <= Math.floor(existingCount * 0.5)) {
+              if (existingCount >= 2 && incomingRowsRaw.length === 0) {
                 return res.status(200).json({
                   status: "skipped",
                   success: false,
-                  message: `Proteksi Anti-Hapus Server Aktif: Data baru untuk sheet ${upperTbl} (${incomingRowsRaw.length} baris) jauh lebih sedikit dibanding data tersimpan (${existingCount} baris). Operasi ditolak demi mencegah kehilangan data.`
+                  message: `Proteksi Anti-Hapus Server Aktif: Penimpaan kosong pada sheet ${upperTbl} (tersimpan ${existingCount} baris) ditolak demi mencegah kehilangan data.`
+                });
+              }
+              if (existingCount >= 5 && incomingRowsRaw.length < Math.floor(existingCount * 0.8)) {
+                return res.status(200).json({
+                  status: "skipped",
+                  success: false,
+                  message: `Proteksi Anti-Hapus Server Aktif (>20% drop): Data baru untuk sheet ${upperTbl} (${incomingRowsRaw.length} baris) jauh lebih sedikit dibanding data tersimpan (${existingCount} baris). Operasi ditolak.`
                 });
               }
             }
@@ -2357,11 +2519,16 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
       }
     }
 
-    // Server-side Anti-Wipe Guard untuk sheet master kritis (melindungi meski GAS belum di-deploy ulang)
+    // Server-side Universal Anti-Wipe Guard untuk seluruh 164 sheet (melindungi meski GAS belum di-deploy ulang)
     if (req.method !== "GET" && isTableReplaceAction && parsedPayloadObj && !parsedPayloadObj.forceTruncate && !parsedPayloadObj.forceWipeEmpty && !parsedPayloadObj.append && !parsedPayloadObj.isAppend) {
-      const targetTable = String(parsedPayloadObj.table || parsedPayloadObj.sheetName || (parsedAction.toLowerCase() === "sync" ? "SISWA" : "")).trim().toUpperCase();
-      if (CRITICAL_MASTER_SHEETS.has(targetTable)) {
-        const incomingRows = Array.isArray(parsedPayloadObj.data) ? parsedPayloadObj.data : (Array.isArray(parsedPayloadObj.records) ? parsedPayloadObj.records : null);
+      const targetTableRaw = String(parsedPayloadObj.table || parsedPayloadObj.sheetName || parsedPayloadObj.sheet || (parsedAction.toLowerCase() === "sync" ? "SISWA" : "")).trim();
+      const targetTable = resolveCanonicalSheetName(targetTableRaw).toUpperCase();
+      if (targetTable) {
+        const incomingRows = Array.isArray(parsedPayloadObj.data)
+          ? parsedPayloadObj.data
+          : (Array.isArray(parsedPayloadObj.records)
+              ? parsedPayloadObj.records
+              : (Array.isArray(parsedPayloadObj.rows) ? parsedPayloadObj.rows : null));
         if (incomingRows) {
           const ssId = String(parsedPayloadObj.spreadsheetId || parsedPayloadObj.ssId || DEFAULT_SETTINGS.spreadsheetId || "").trim();
           let existingCount = 0;
@@ -2379,11 +2546,18 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               }
             } catch {}
           }
-          if (existingCount >= 3 && incomingRows.length <= Math.floor(existingCount * 0.5)) {
+          if (existingCount >= 2 && incomingRows.length === 0) {
             return res.status(200).json({
               status: "skipped",
               success: false,
-              message: `Proteksi Anti-Hapus Server Aktif: Data baru untuk sheet ${targetTable} (${incomingRows.length} baris) jauh lebih sedikit dibanding data di Spreadsheet (${existingCount} baris). Operasi ditolak demi mencegah kehilangan data.`
+              message: `Proteksi Anti-Hapus Server Aktif: Penimpaan kosong pada sheet ${targetTable} (tersimpan ${existingCount} baris) ditolak demi mencegah kehilangan data.`
+            });
+          }
+          if (existingCount >= 5 && incomingRows.length < Math.floor(existingCount * 0.8)) {
+            return res.status(200).json({
+              status: "skipped",
+              success: false,
+              message: `Proteksi Anti-Hapus Server Aktif (>20% drop): Data baru untuk sheet ${targetTable} (${incomingRows.length} baris) jauh lebih sedikit dibanding data di Spreadsheet (${existingCount} baris). Operasi ditolak demi mencegah kehilangan data.`
             });
           }
         }
@@ -3100,11 +3274,33 @@ function filterTombstonedCbtRows(sheetName: string, rows: any[]): any[] {
 }
 
 // High-speed Server-Side Sheet CSV Cache (45s TTL) & In-Flight Request Deduplication
-const sheetDataCache = new Map<string, { rows: any[]; gid?: string; timestamp: number }>();
+const sheetDataCache = new Map<string, { rows: any[]; gid?: string; timestamp: number; gzipBuffer?: Buffer; gzipSource?: string }>();
 const inFlightSheetPromises = new Map<string, Promise<{ rows: any[]; gid?: string; source: string } | null>>();
 const inFlightFullSheetPromises = new Map<string, Promise<any[]>>();
-let bulkSyncCache: { spreadsheetId: string; sheetMap: Record<string, any[]>; sheetCount: number; totalRows: number; timestamp: number } | null = null;
+const syncSheetsResponseCache = new Map<string, {
+  spreadsheetId: string;
+  sheetsUpper: string[];
+  payload: any;
+  gzipBuffer?: Buffer;
+  timestamp: number;
+}>();
+const inFlightSyncSheetsPromises = new Map<string, Promise<{ payload: any; gzipBuffer?: Buffer }>>();
+let bulkSyncCache: {
+  spreadsheetId: string;
+  sheetMap: Record<string, any[]>;
+  sheetCount: number;
+  totalRows: number;
+  timestamp: number;
+  source?: string;
+  isLite?: boolean;
+  gzipBuffer?: Buffer;
+  liteGzipBuffer?: Buffer;
+  liteSheetMap?: Record<string, any[]>;
+  liteSheetCount?: number;
+  liteTotalRows?: number;
+} | null = null;
 let inFlightBulkSyncPromise: Promise<any> | null = null;
+let inFlightBulkLitePromise: Promise<any> | null = null;
 
 // Sheets requiring raw GAS cell types first (formatted currency/numbers); all others prefer fast CDN CSV export to avoid GAS concurrency throttling
 const GAS_FIRST_SHEET_SET = new Set([
@@ -3380,14 +3576,28 @@ app.get("/api/sheet-data/:sheetName", async (req, res) => {
       ((!forceRefresh && cacheAgeMs < 45000) || (forceRefresh && cacheAgeMs < forceCoalesceMs))
     ) {
       const finalRows = mergeWithRecentUpdates(sheetName, existingCachedEntry.rows);
-      return res.json({
+      const sourceLabel = forceRefresh ? 'server-ram-cache-coalesced' : 'server-ram-cache-instant';
+      const payloadObj = {
         success: true,
         sheetName,
         gid: existingCachedEntry.gid,
         data: finalRows,
         count: finalRows.length,
-        source: forceRefresh ? 'server-ram-cache-coalesced' : 'server-ram-cache-instant'
-      });
+        source: sourceLabel
+      };
+      if (finalRows === existingCachedEntry.rows) {
+        if (!existingCachedEntry.gzipBuffer && existingCachedEntry.rows.length >= 25) {
+          existingCachedEntry.gzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+            zlib.gzip(Buffer.from(JSON.stringify(payloadObj), 'utf8'), { level: 6 }, (err, buf) => {
+              resolveGzip(err ? undefined : buf);
+            });
+          });
+        }
+        if (existingCachedEntry.gzipBuffer) {
+          return sendJsonMaybePreGzipped(req, res, payloadObj, existingCachedEntry.gzipBuffer);
+        }
+      }
+      return res.json(payloadObj);
     }
 
     if (bypassRecent) {
@@ -7742,7 +7952,7 @@ app.post("/api/sosial/sync-yatim", async (req, res) => {
 });
 
 // Dedicated endpoint to permanently wipe attendance data
-app.post("/api/absensi/clear", async (req, res) => {
+app.post("/api/absensi/clear", requireAdminAuth, async (req, res) => {
   try {
     const { scope, date, classId, scriptUrl: customScriptUrl, spreadsheetId: customSsId } = req.body || {};
     const settings = readSettings();
@@ -7878,7 +8088,7 @@ app.post("/api/absensi/clear", async (req, res) => {
   }
 });
 
-// Authoritative pre-flight check before launching a CBT exam: verifies live HASIL_UJIAN & LOG_UJIAN SELESAI
+// Authoritative pre-flight check before launching a CBT exam: verifies live HASIL_UJIAN, LOG_UJIAN SELESAI, and DRAFT_JAWABAN SELESAI
 app.get("/api/cbt/check-attempt", async (req, res) => {
   try {
     const settings = readSettings();
@@ -7889,50 +8099,71 @@ app.get("/api/cbt/check-attempt", async (req, res) => {
     const targetExamVariants = new Set<string>([
       ...expandCbtExamIdVariants(req.query.ujianId),
       ...expandCbtExamIdVariants(req.query.idJadwal),
+      ...expandCbtExamIdVariants(req.query.jadwalUjianId),
       ...expandCbtExamIdVariants(req.query.examId)
     ]);
     const targetBankVariants = new Set<string>(expandCbtExamIdVariants(req.query.bankSoalId));
     const nisnVars = new Set<string>(normalizeStudentDigitsVariants(req.query.nisn));
     const siswaIdVars = new Set<string>(normalizeStudentDigitsVariants(String(req.query.siswaId || "").replace(/^SIS_/, "")));
-    const targetNama = String(req.query.namaSiswa || "").trim().toLowerCase();
+    const targetNama = String(req.query.namaSiswa || "").trim().toLowerCase().replace(/\s+/g, " ");
+    const targetNamaUjian = String(req.query.namaUjian || req.query.mapel || "").trim().toLowerCase().replace(/\s+/g, " ");
 
-    if (targetExamVariants.size === 0 && targetBankVariants.size === 0) {
+    if (targetExamVariants.size === 0 && targetBankVariants.size === 0 && !targetNamaUjian) {
       return res.json({ success: true, alreadyCompleted: false });
     }
 
-    const cacheWindow = forceFresh ? 5000 : 15000;
-    const [rawHasil, rawLogs] = await Promise.all([
-      getFullSheetRows("HASIL_UJIAN", spreadsheetId, scriptUrl, { preferCacheMs: cacheWindow, csvFirst: true }).catch(() => []),
-      getFullSheetRows("LOG_UJIAN", spreadsheetId, scriptUrl, { preferCacheMs: cacheWindow, csvFirst: true }).catch(() => [])
+    const fetchOpts = { preferCacheMs: forceFresh ? 0 : 15000, csvFirst: !forceFresh };
+    const [rawHasil, rawLogs, rawDrafts] = await Promise.all([
+      getFullSheetRows("HASIL_UJIAN", spreadsheetId, scriptUrl, fetchOpts).catch(() => []),
+      getFullSheetRows("LOG_UJIAN", spreadsheetId, scriptUrl, fetchOpts).catch(() => []),
+      getFullSheetRows("DRAFT_JAWABAN", spreadsheetId, scriptUrl, fetchOpts).catch(() => [])
     ]);
 
     const matchesStudent = (row: any): boolean => {
       if (!row) return false;
-      const rNisnVars = normalizeStudentDigitsVariants(row.NISN || row.nisn);
+      const rNisnVars = normalizeStudentDigitsVariants(row.NISN || row.nisn || row.username);
+      const queryHasValidNisn = Array.from(nisnVars).some((v) => v.length >= 6);
+      const rowHasValidNisn = rNisnVars.some((v) => v.length >= 6);
+
       if (nisnVars.size > 0 && rNisnVars.length > 0) {
-        // Require numeric digits match (ignoring leading zeroes for >=6 digit NISN)
-        const matched = rNisnVars.some((rv) => nisnVars.has(rv));
-        if (matched) return true;
-        // If both sides have valid >=6 digit NISN and didn't match, reject immediately
-        if (Array.from(nisnVars).some((v) => v.length >= 6) && rNisnVars.some((v) => v.length >= 6)) {
-          return false;
-        }
+        if (rNisnVars.some((rv) => nisnVars.has(rv))) return true;
+        // Reject only when both records hold distinct valid >=6 digit NISNs
+        if (queryHasValidNisn && rowHasValidNisn) return false;
       }
-      const rSidVars = normalizeStudentDigitsVariants(String(row.SiswaID || row.siswaId || "").replace(/^SIS_/, ""));
+
+      const rSidVars = normalizeStudentDigitsVariants(String(row.SiswaID || row.siswaId || row.studentId || "").replace(/^SIS_/, ""));
       if (siswaIdVars.size > 0 && rSidVars.some((rv) => siswaIdVars.has(rv))) {
         return true;
       }
-      const rName = String(row.NamaSiswa || row.namaSiswa || "").trim().toLowerCase();
-      return Boolean(targetNama && rName && targetNama === rName && nisnVars.size === 0);
+
+      if (!rowHasValidNisn) {
+        const rName = String(row.NamaSiswa || row.namaSiswa || row.Username || row.username || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (targetNama && rName && targetNama === rName) return true;
+      }
+      return false;
     };
 
     const matchesExam = (row: any): boolean => {
       if (!row) return false;
       const rExVars = [
         ...expandCbtExamIdVariants(row.UjianID || row.ujianId || row.idUjian),
-        ...expandCbtExamIdVariants(row.IdJadwal || row.idJadwal)
+        ...expandCbtExamIdVariants(row.IdJadwal || row.idJadwal || row.JadwalUjianID || row.jadwalUjianId || row.JadwalID || row.jadwalId),
+        ...expandCbtExamIdVariants(row.ExamID || row.examId)
       ];
       if (rExVars.some((rv) => targetExamVariants.has(rv))) return true;
+
+      const rBankVars = expandCbtExamIdVariants(row.BankSoalID || row.bankSoalId);
+      if (targetBankVariants.size > 0 && rBankVars.some((bv) => targetBankVariants.has(bv))) {
+        const rowNamaUjian = String(row.NamaUjian || row.namaUjian || row.Mapel || row.mapel || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (rExVars.length === 0 || !targetNamaUjian || !rowNamaUjian || rowNamaUjian === targetNamaUjian) {
+          return true;
+        }
+      }
+
+      if (rExVars.length === 0 && targetNamaUjian) {
+        const rowNamaUjian = String(row.NamaUjian || row.namaUjian || row.Mapel || row.mapel || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (rowNamaUjian && rowNamaUjian === targetNamaUjian) return true;
+      }
       return false;
     };
 
@@ -7966,9 +8197,113 @@ app.get("/api/cbt/check-attempt", async (req, res) => {
       });
     }
 
+    const matchedCompletedDraft = (rawDrafts || []).find((d: any) => {
+      if (!d || !matchesStudent(d) || !matchesExam(d)) return false;
+      let status = String(d.Status || d.status || "").trim().toUpperCase();
+      if (!status && typeof d.JawabanJSON === "string") {
+        try {
+          const parsed = JSON.parse(d.JawabanJSON);
+          if (parsed?.mode === "penugasan") return false;
+          status = String(parsed?.status || "").trim().toUpperCase();
+        } catch {}
+      }
+      return status === "SELESAI" || status === "SUBMITTED";
+    });
+
+    if (matchedCompletedDraft) {
+      return res.json({
+        success: true,
+        alreadyCompleted: true,
+        source: "DRAFT_JAWABAN",
+        record: matchedCompletedDraft
+      });
+    }
+
     return res.json({ success: true, alreadyCompleted: false });
   } catch (err: any) {
     return res.json({ success: false, alreadyCompleted: false, error: err?.message || "Gagal memeriksa status pengerjaan." });
+  }
+});
+
+// Authoritative pre-flight check before launching a Penugasan / Assignment: verifies live PENGUMPULAN_TUGAS
+app.get("/api/penugasan/check-attempt", async (req, res) => {
+  try {
+    const settings = readSettings();
+    const scriptUrl = (req.query.scriptUrl as string) || settings.scriptUrl || DEFAULT_SETTINGS.scriptUrl;
+    const spreadsheetId = (req.query.spreadsheetId as string) || settings.spreadsheetId || DEFAULT_SETTINGS.spreadsheetId;
+    const forceFresh = req.query.force === "true" || req.query.force === "1";
+
+    const targetTaskIds = new Set<string>(
+      [req.query.tugasId, req.query.kodeSubTugas]
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter((v) => Boolean(v) && v !== "-")
+    );
+    const nisnVars = new Set<string>(normalizeStudentDigitsVariants(req.query.nisn));
+    const siswaIdVars = new Set<string>(normalizeStudentDigitsVariants(String(req.query.siswaId || "").replace(/^SIS_/, "")));
+    const targetNama = String(req.query.namaSiswa || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+    if (targetTaskIds.size === 0) {
+      return res.json({ success: true, alreadyCompleted: false });
+    }
+
+    const fetchOpts = { preferCacheMs: forceFresh ? 0 : 15000, csvFirst: !forceFresh };
+    const existingSubs = await getFullSheetRows("PENGUMPULAN_TUGAS", spreadsheetId, scriptUrl, fetchOpts).catch(() => []);
+
+    const validDoneStatuses = new Set([
+      "SUDAH MENGUMPULKAN",
+      "SELESAI",
+      "SUDAH DINILAI",
+      "MENUNGGU_PENILAIAN",
+      "TERDINILAI_AI",
+      "DINILAI_GURU"
+    ]);
+
+    const matchedSub = (existingSubs || []).find((row: any) => {
+      if (!row) return false;
+      const rTaskIds = [row.TugasID, row.tugasId, row.KodeSubTugas, row.kodeSubTugas]
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter(Boolean);
+      if (!rTaskIds.some((tid) => targetTaskIds.has(tid))) return false;
+
+      const rNisnVars = normalizeStudentDigitsVariants(row.NISN || row.nisn);
+      const queryHasValidNisn = Array.from(nisnVars).some((v) => v.length >= 6);
+      const rowHasValidNisn = rNisnVars.some((v) => v.length >= 6);
+      let sameStudent = false;
+      if (nisnVars.size > 0 && rNisnVars.length > 0) {
+        if (rNisnVars.some((rv) => nisnVars.has(rv))) sameStudent = true;
+        else if (queryHasValidNisn && rowHasValidNisn) return false;
+      }
+      if (!sameStudent) {
+        const rSidVars = normalizeStudentDigitsVariants(String(row.SiswaID || row.siswaId || row.studentId || "").replace(/^SIS_/, ""));
+        if (siswaIdVars.size > 0 && rSidVars.some((rv) => siswaIdVars.has(rv))) sameStudent = true;
+      }
+      if (!sameStudent && !rowHasValidNisn) {
+        const rName = String(row.NamaSiswa || row.namaSiswa || row.studentName || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (targetNama && rName && targetNama === rName) sameStudent = true;
+      }
+      if (!sameStudent) return false;
+
+      const upperStatus = String(row.Status || row.status || "").trim().toUpperCase();
+      const rawScore = row.NilaiAkhir ?? row.nilaiAkhir ?? row.Nilai ?? row.nilai;
+      const hasScore = rawScore !== null && rawScore !== undefined && String(rawScore).trim() !== "";
+      if (upperStatus === "BELUM MENGUMPULKAN" || upperStatus === "BELUM DIKERJAKAN" || upperStatus === "SEDANG_DIKERJAKAN") {
+        return false;
+      }
+      return validDoneStatuses.has(upperStatus) || hasScore || Boolean(row.WaktuKumpul || row.submittedAt);
+    });
+
+    if (matchedSub) {
+      return res.json({
+        success: true,
+        alreadyCompleted: true,
+        source: "PENGUMPULAN_TUGAS",
+        record: matchedSub
+      });
+    }
+
+    return res.json({ success: true, alreadyCompleted: false });
+  } catch (err: any) {
+    return res.json({ success: false, alreadyCompleted: false, error: err?.message || "Gagal memeriksa status pengumpulan tugas." });
   }
 });
 
@@ -8117,19 +8452,24 @@ app.post("/api/cbt/submit-ujian", async (req, res) => {
     };
 
     const resultPayload = await withSheetWriteLock(`CBT_SUBMIT:${spreadsheetId}`, async () => {
-      // Baca sheet dari RAM cache hangat (yang selalu diperbarui setiap submit) atau fallback ke live sheet
+      // Baca sheet dengan coalesce lock-safe cache (8s) agar lonjakan 100-500 submit CBT tidak mengulang full-scan DB
       const [existingHasil, existingNilai, existingLogs] = await Promise.all([
-        getFullSheetRows('HASIL_UJIAN', spreadsheetId, scriptUrl, { preferCacheMs: 30000, csvFirst: true }).catch(() => []),
+        getFullSheetRows('HASIL_UJIAN', spreadsheetId, scriptUrl, { preferCacheMs: 8000, csvFirst: false }).catch(() => []),
         getFullSheetRows('NILAI', spreadsheetId, scriptUrl, { preferCacheMs: 60000, csvFirst: true }).catch(() => []),
-        getFullSheetRows('LOG_UJIAN', spreadsheetId, scriptUrl, { preferCacheMs: 30000, csvFirst: true }).catch(() => [])
+        getFullSheetRows('LOG_UJIAN', spreadsheetId, scriptUrl, { preferCacheMs: 8000, csvFirst: false }).catch(() => [])
       ]);
 
       const matchHasilEntry = (h: any) => {
-        const hExams = [...expandCbtExamIdVariants(h.UjianID || h.ujianId || h.idUjian), ...expandCbtExamIdVariants(h.IdJadwal || h.idJadwal)];
+        const hExams = [
+          ...expandCbtExamIdVariants(h.UjianID || h.ujianId || h.idUjian),
+          ...expandCbtExamIdVariants(h.IdJadwal || h.idJadwal || h.JadwalUjianID || h.jadwalUjianId)
+        ];
         const sameExam = hExams.some((hx) => sExamVariants.has(hx));
         if (!sameExam) return false;
         const hStu = [...normalizeStudentDigitsVariants(h.NISN || h.nisn), ...normalizeStudentDigitsVariants(String(h.SiswaID || h.siswaId || '').replace(/^SIS_/, ''))];
-        return hStu.some((hs) => sStudentVariants.has(hs));
+        if (hStu.some((hs) => sStudentVariants.has(hs))) return true;
+        const hName = String(h.NamaSiswa || h.namaSiswa || '').trim().toLowerCase();
+        return Boolean(sNama && hName && sNama.toLowerCase() === hName && hStu.length === 0);
       };
 
       const sanitizedExistingHasil = dedupeAndSanitizeHasilUjianRows(existingHasil);
@@ -8203,7 +8543,11 @@ app.post("/api/cbt/submit-ujian", async (req, res) => {
         }
       };
 
-      if (existingSameExam && !allowOverwrite && String(existingSameExam.StatusTuntas || '').trim() !== '') {
+      const existingSelesaiLog = dedupeAndSanitizeLogUjianRows(existingLogs).find((l: any) => {
+        return String(l.Status || l.status || '').trim().toUpperCase() === 'SELESAI' && matchHasilEntry(l);
+      });
+
+      if ((existingSameExam || existingSelesaiLog) && !allowOverwrite) {
         const draftRes = await cleanDraftsLocked(sanitizedExistingHasil);
         const repairPromises: Promise<any>[] = [];
 
@@ -8221,17 +8565,18 @@ app.post("/api/cbt/submit-ujian", async (req, res) => {
           await Promise.allSettled(repairPromises);
         }
 
-        const existingNilaiVal = Number(existingSameExam.Nilai ?? existingSameExam.nilaiAkhir ?? sNilai);
+        const matchedRec = existingSameExam || existingSelesaiLog;
+        const existingNilaiVal = existingSameExam ? Number(existingSameExam.Nilai ?? existingSameExam.nilaiAkhir ?? sNilai) : sNilai;
         return {
           status: 200,
           body: {
             success: true,
             alreadySubmitted: true,
             message: `Hasil ujian ${sNama} (${sMapel}) sudah tercatat sebelumnya dan dilindungi dari penimpaan ganda.`,
-            idHasil: existingSameExam.HasilUjianID || existingSameExam.idHasil || idHasil,
+            idHasil: existingSameExam?.HasilUjianID || existingSameExam?.idHasil || existingSelesaiLog?.LogUjianID || idHasil,
             nilai: existingNilaiVal,
-            status: existingSameExam.StatusTuntas || sStatus,
-            record: existingSameExam,
+            status: existingSameExam?.StatusTuntas || existingSelesaiLog?.Status || sStatus,
+            record: matchedRec,
             totalHasilRows: sanitizedExistingHasil.length,
             prunedDrafts: draftRes.prunedCount
           }
@@ -8377,8 +8722,18 @@ app.post("/api/cbt/submit-ujian", async (req, res) => {
       sheetDataCache.set(`${spreadsheetId}:NILAI`, { rows: finalNilaiRows, timestamp: Date.now() });
 
       if (shouldUseSupabasePrimarySync()) {
+        const hasilSupabaseWrite = hasilShrank
+          ? pushSheetToGas('HASIL_UJIAN', finalHasilRows, true)
+          : (() => {
+              recentSheetUpdates.set('HASIL_UJIAN', { rows: finalHasilRows, timestamp: Date.now() });
+              sheetDataCache.set(`${spreadsheetId}:HASIL_UJIAN`, { rows: finalHasilRows, timestamp: Date.now() });
+              return mirrorRecordsToSupabase('HASIL_UJIAN', [hasilRow], {
+                forceEvenIfStandby: true,
+                replaceSheet: false
+              });
+            })();
         await Promise.allSettled([
-          pushSheetToGas('HASIL_UJIAN', finalHasilRows, hasilShrank),
+          hasilSupabaseWrite,
           mirrorRecordsToSupabase('LOG_UJIAN', [newLogRecord], { forceEvenIfStandby: true, replaceSheet: false }),
           mirrorRecordsToSupabase('NILAI', [nilaiRecord], { forceEvenIfStandby: true, replaceSheet: false }),
           ...(draftRes.draftsChanged
@@ -8386,6 +8741,7 @@ app.post("/api/cbt/submit-ujian", async (req, res) => {
             : [])
         ]);
         if (scriptUrl) {
+          if (!hasilShrank) enqueueGasSheetBackup('HASIL_UJIAN', spreadsheetId, scriptUrl, finalHasilRows, false, 800);
           if (draftRes.draftsChanged) enqueueGasSheetBackup('DRAFT_JAWABAN', spreadsheetId, scriptUrl, draftRes.nextDrafts, true, 1500);
           enqueueGasSheetBackup('LOG_UJIAN', spreadsheetId, scriptUrl, finalLogRows, false, 1500);
           enqueueGasSheetBackup('NILAI', spreadsheetId, scriptUrl, finalNilaiRows, false, 2000);
@@ -8675,7 +9031,7 @@ app.post("/api/users/generate-all", async (req, res) => {
 });
 
 // Endpoint Pembersihan Data Dummy / Reset ke Production
-app.all("/api/reset-database-production", async (req, res) => {
+app.post("/api/reset-database-production", requireAdminAuth, async (req, res) => {
   try {
     const settings = readSettings();
     const spreadsheetId = (req.body?.spreadsheetId as string) || (req.query?.spreadsheetId as string) || settings.spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
@@ -8688,11 +9044,14 @@ app.all("/api/reset-database-production", async (req, res) => {
       });
     }
 
+    const dryRun = Boolean(req.body?.dryRun);
     const gasResp = await safeFetchGAS(scriptUrl, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
         action: "resetDatabaseToProduction",
+        dryRun,
+        confirm: !dryRun,
         spreadsheetId
       })
     }, 45000);
@@ -8732,15 +9091,416 @@ app.all("/api/reset-database-production", async (req, res) => {
     sheetDataCache.clear();
     recentSheetUpdates.clear();
     bulkSyncCache = null;
+    cachedSheetGids = null;
 
     return res.json({
       success: true,
-      message: "Proses pembersihan baris dummy/contoh/test pada Google Spreadsheet berhasil dijalankan.",
+      dryRun,
+      message: gasResult?.message || "Proses pembersihan baris dummy/contoh/test pada Google Spreadsheet berhasil dijalankan.",
       spreadsheetId,
       gasResult
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message || "Gagal memproses pembersihan database produksi." });
+  }
+});
+
+// Endpoint Lengkapi Kolom Skema Resmi 164 Sheet (Additive Non-Destructive)
+app.post("/api/database/migrate-missing-columns", async (req, res) => {
+  try {
+    const settings = readSettings();
+    const spreadsheetId = (req.body?.spreadsheetId as string) || settings.spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
+    const scriptUrl = normalizeProductionGasUrl(String(req.body?.scriptUrl || settings.scriptUrl || DEFAULT_SETTINGS.scriptUrl || "").trim());
+
+    if (!scriptUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "URL Web App Google Apps Script belum dikonfigurasi."
+      });
+    }
+
+    const gasResp = await safeFetchGAS(scriptUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "autoMigrateAndSyncMissingColumns",
+        spreadsheetId
+      })
+    }, 60000);
+
+    const rawText = gasResp.text || "";
+    const isHtml = rawText.startsWith("<") || rawText.toLowerCase().includes("<!doctype") || rawText.toLowerCase().includes("<html") || rawText.toLowerCase().includes("page not found");
+    if (!gasResp.ok || isHtml) {
+      return res.status(503).json({
+        success: false,
+        isGasOffline: true,
+        spreadsheetId,
+        message: isHtml
+          ? "Google Apps Script mengembalikan halaman HTML. Silakan deploy ulang Web App GAS."
+          : (gasResp.error || "Gagal menghubungi Google Apps Script untuk migrasi kolom.")
+      });
+    }
+
+    let gasResult: any = null;
+    try {
+      gasResult = JSON.parse(rawText);
+    } catch {
+      gasResult = { rawText: rawText.slice(0, 300) };
+    }
+
+    if (gasResult && gasResult.success === false) {
+      return res.status(502).json({
+        success: false,
+        spreadsheetId,
+        message: gasResult.message || gasResult.error || "GAS gagal menyesuaikan kolom.",
+        gasResult
+      });
+    }
+
+    sheetDataCache.clear();
+    recentSheetUpdates.clear();
+    bulkSyncCache = null;
+    cachedSheetGids = null;
+
+    return res.json({
+      success: true,
+      spreadsheetId,
+      message: gasResult?.message || "Seluruh kolom 164 tabel master telah disesuaikan tanpa menghapus data.",
+      report: gasResult?.report || null,
+      gasResult
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message || "Gagal menjalankan penyesuaian kolom Spreadsheet." });
+  }
+});
+
+// Endpoint Merapikan Urutan Tab, Urutan Header, & Tanda Merah Kolom/Tab Tak Terpakai (ZERO Auto-Deletion)
+app.post("/api/spreadsheet/organize", requireAdminAuth, async (req, res) => {
+  try {
+    const settings = readSettings();
+    const spreadsheetId = (req.body?.spreadsheetId as string) || settings.spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
+    const scriptUrl = normalizeProductionGasUrl(String(req.body?.scriptUrl || settings.scriptUrl || DEFAULT_SETTINGS.scriptUrl || "").trim());
+
+    if (!scriptUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "URL Web App Google Apps Script belum dikonfigurasi."
+      });
+    }
+
+    const gasResp = await safeFetchGAS(scriptUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        action: "ORGANIZE_SPREADSHEET",
+        spreadsheetId,
+        sheetNames: req.body?.sheetNames || null
+      })
+    }, 90000);
+
+    const rawText = gasResp.text || "";
+    const isHtml = rawText.startsWith("<") || rawText.toLowerCase().includes("<!doctype") || rawText.toLowerCase().includes("<html") || rawText.toLowerCase().includes("page not found");
+    if (!gasResp.ok || isHtml) {
+      return res.status(503).json({
+        success: false,
+        isGasOffline: true,
+        spreadsheetId,
+        message: isHtml
+          ? "Google Apps Script mengembalikan halaman HTML saat merapikan spreadsheet. Pastikan Code.gs terbaru sudah di-deploy ulang ke Web App URL."
+          : (gasResp.error || "Gagal menghubungi Google Apps Script untuk merapikan spreadsheet.")
+      });
+    }
+
+    let gasResult: any = null;
+    try {
+      gasResult = JSON.parse(rawText);
+    } catch {
+      gasResult = { rawText: rawText.slice(0, 300) };
+    }
+
+    if (gasResult && gasResult.success === false) {
+      return res.status(502).json({
+        success: false,
+        spreadsheetId,
+        message: gasResult.message || gasResult.error || "GAS gagal merapikan struktur spreadsheet.",
+        gasResult
+      });
+    }
+
+    sheetDataCache.clear();
+    recentSheetUpdates.clear();
+    bulkSyncCache = null;
+    cachedSheetGids = null;
+
+    return res.json({
+      success: true,
+      spreadsheetId,
+      message: gasResult?.message || "Penataan tab & header Spreadsheet berhasil selesai.",
+      report: gasResult?.report || null,
+      gasResult
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message || "Gagal merapikan struktur Spreadsheet." });
+  }
+});
+
+const LITE_EXCLUDED_SHEETS = new Set(["AUDIT_LOG", "LOG", "JAWABAN"]);
+
+function buildLiteSheetProjection(sheetMap: Record<string, any[]>): {
+  liteMap: Record<string, any[]>;
+  liteSheetCount: number;
+  liteTotalRows: number;
+} {
+  const liteMap: Record<string, any[]> = {};
+  const seenUpper = new Set<string>();
+  let liteTotalRows = 0;
+  for (const [k, rows] of Object.entries(sheetMap || {})) {
+    const up = k.toUpperCase();
+    if (LITE_EXCLUDED_SHEETS.has(up)) continue;
+    liteMap[k] = rows;
+    if (!seenUpper.has(up)) {
+      seenUpper.add(up);
+      liteTotalRows += Array.isArray(rows) ? rows.length : 0;
+    }
+  }
+  return { liteMap, liteSheetCount: seenUpper.size, liteTotalRows };
+}
+
+function sendJsonMaybePreGzipped(
+  req: express.Request,
+  res: express.Response,
+  payloadObj: any,
+  cachedGzipBuf?: Buffer
+) {
+  const acceptEnc = String(req.headers["accept-encoding"] || "");
+  if (cachedGzipBuf && acceptEnc.includes("gzip")) {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Encoding", "gzip");
+    res.setHeader("Vary", "Accept-Encoding");
+    res.setHeader("Content-Length", String(cachedGzipBuf.length));
+    return res.end(cachedGzipBuf);
+  }
+  return res.json(payloadObj);
+}
+
+// Targeted Multi-Sheet Fast Sync Endpoint (e.g. /api/sync-sheets?sheets=SISWA,GURU,TAGIHAN)
+// Coalesces concurrent requests + caches pre-gzipped payload so 100-500 concurrent users hit RAM/1 DB query
+app.get("/api/sync-sheets", async (req, res) => {
+  try {
+    const rawSheets = String(req.query.sheets || "").trim();
+    if (!rawSheets) {
+      return res.status(400).json({ success: false, error: "Parameter sheets wajib diisi." });
+    }
+    const requestedSheets = Array.from(
+      new Set(
+        rawSheets
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+    const spreadsheetId = (req.query.spreadsheetId as string) || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
+    const scriptUrl = normalizeProductionGasUrl(String(req.query.scriptUrl || readSettings().scriptUrl || DEFAULT_SETTINGS.scriptUrl || "").trim());
+    const forceRefresh = req.query.force === "true" || req.query.force === "1";
+    const maxAgeMs = forceRefresh ? 6000 : 45000;
+    const sortedUpper = requestedSheets.map((s) => s.toUpperCase()).sort();
+    const batchCacheKey = `${spreadsheetId}:${sortedUpper.join(",")}`;
+    const now = Date.now();
+
+    const existingBatchResp = syncSheetsResponseCache.get(batchCacheKey);
+    if (existingBatchResp && now - existingBatchResp.timestamp < maxAgeMs) {
+      let hasNewerMutation = false;
+      for (const up of sortedUpper) {
+        const recent = recentSheetUpdates.get(up);
+        const cached = sheetDataCache.get(`${spreadsheetId}:${up}`);
+        if ((recent && recent.timestamp > existingBatchResp.timestamp) || (cached && cached.timestamp > existingBatchResp.timestamp)) {
+          hasNewerMutation = true;
+          break;
+        }
+      }
+      if (!hasNewerMutation) {
+        return sendJsonMaybePreGzipped(req, res, existingBatchResp.payload, existingBatchResp.gzipBuffer);
+      }
+    }
+
+    let inFlightBatch = !forceRefresh ? inFlightSyncSheetsPromises.get(batchCacheKey) : undefined;
+    if (!inFlightBatch) {
+      inFlightBatch = (async () => {
+        const sheetMap: Record<string, any[]> = {};
+        const staleSheets: string[] = [];
+        const innerNow = Date.now();
+
+        for (const rawName of requestedSheets) {
+          const upper = rawName.toUpperCase();
+          const canonical = resolveCanonicalSheetName(rawName);
+          const cacheKey = `${spreadsheetId}:${upper}`;
+          const cached = sheetDataCache.get(cacheKey);
+          const isStaleMini = cached && cached.rows.length <= 5 && ["TABUNGAN", "SISWA", "PEMBAYARAN", "TAGIHAN"].includes(upper);
+          if (cached && !isStaleMini && innerNow - cached.timestamp < maxAgeMs) {
+            const merged = mergeWithRecentUpdates(upper, cached.rows);
+            sheetMap[canonical] = merged;
+            if (canonical !== upper) sheetMap[upper] = merged;
+          } else {
+            staleSheets.push(canonical);
+          }
+        }
+
+        let sourceTag = "server-ram-cache-instant";
+        if (staleSheets.length > 0) {
+          const unresolvedSheets = new Set<string>(staleSheets.map((s) => s.toUpperCase()));
+
+          if (shouldUseSupabasePrimarySync()) {
+            const sbBatch = await readMultipleSheetsFromSupabase(staleSheets);
+            if (sbBatch) {
+              if (sbBatch.foundSheets.size > 0) {
+                sourceTag = `supabase-primary-${sbBatch.via}`;
+              }
+              for (const reqSheet of staleSheets) {
+                const up = reqSheet.toUpperCase();
+                if (sbBatch.foundSheets.has(up)) {
+                  const rawRows = sbBatch.sheetMap[reqSheet] || sbBatch.sheetMap[up] || [];
+                  sheetDataCache.set(`${spreadsheetId}:${up}`, { rows: rawRows, timestamp: Date.now() });
+                  const merged = mergeWithRecentUpdates(up, rawRows);
+                  sheetMap[reqSheet] = merged;
+                  if (reqSheet !== up) sheetMap[up] = merged;
+                  unresolvedSheets.delete(up);
+                }
+              }
+            }
+          }
+
+          // Fast-path skip any sheets already confirmed empty in RAM within last 5 minutes
+          for (const up of Array.from(unresolvedSheets)) {
+            const cachedEmptyAt = supabaseEmptySheetCache.get(up);
+            if (cachedEmptyAt && Date.now() - cachedEmptyAt < 300000) {
+              const canonical = resolveCanonicalSheetName(up);
+              const merged = mergeWithRecentUpdates(up, []);
+              sheetDataCache.set(`${spreadsheetId}:${up}`, { rows: [], timestamp: Date.now() });
+              sheetMap[canonical] = merged;
+              if (canonical !== up) sheetMap[up] = merged;
+              unresolvedSheets.delete(up);
+            }
+          }
+
+          if (unresolvedSheets.size > 0) {
+            const gids = await getOrFetchSheetGids(spreadsheetId);
+            const remainingList = Array.from(unresolvedSheets);
+            const FALLBACK_CONCURRENCY = 4;
+            for (let i = 0; i < remainingList.length; i += FALLBACK_CONCURRENCY) {
+              const chunk = remainingList.slice(i, i + FALLBACK_CONCURRENCY);
+              await Promise.all(
+                chunk.map(async (upperName) => {
+                  const canonical = resolveCanonicalSheetName(upperName);
+                  const gid = (upperName === "UJIAN" && gids["JADWAL_UJIAN"])
+                    ? gids["JADWAL_UJIAN"]
+                    : (findSheetGidCaseInsensitive(gids, upperName) || gids[canonical]);
+                  if (gid) {
+                    try {
+                      const csvUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/export?format=csv&gid=${encodeURIComponent(gid)}`;
+                      const csvResp = await fetch(csvUrl, {
+                        headers: {
+                          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                        }
+                      });
+                      if (csvResp.ok) {
+                        const csvText = await csvResp.text();
+                        if (!csvText.startsWith("<!DOCTYPE html>") && !csvText.startsWith("<html")) {
+                          const rows = parseCsvToObjects(csvText);
+                          sheetDataCache.set(`${spreadsheetId}:${upperName}`, { rows, gid, timestamp: Date.now() });
+                          if (shouldUseSupabasePrimarySync() && !supabaseMirrorState.bootstrappingSheets.has(upperName)) {
+                            supabaseMirrorState.bootstrappingSheets.add(upperName);
+                            mirrorRecordsToSupabase(canonical, rows, { forceEvenIfStandby: true, replaceSheet: true })
+                              .catch(() => {})
+                              .finally(() => supabaseMirrorState.bootstrappingSheets.delete(upperName));
+                          }
+                          const merged = mergeWithRecentUpdates(upperName, rows);
+                          sheetMap[canonical] = merged;
+                          if (canonical !== upperName) sheetMap[upperName] = merged;
+                          if (sourceTag === "server-ram-cache-instant") sourceTag = "google-sheets-csv-fast";
+                          return;
+                        }
+                      }
+                    } catch {}
+                  }
+                  if (scriptUrl) {
+                    try {
+                      const getUrl = `${scriptUrl}${scriptUrl.includes("?") ? "&" : "?"}action=GET_SHEET&sheetName=${encodeURIComponent(canonical)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}`;
+                      const gasResp = await safeFetchGAS(getUrl, { method: "GET" }, 10000);
+                      if (gasResp.ok && !gasResp.text.startsWith("<")) {
+                        const gasData = JSON.parse(gasResp.text);
+                        const rawRows = Array.isArray(gasData.data) ? gasData.data : (Array.isArray(gasData.result) ? gasData.result : []);
+                        const cleanedRows = normalizeRawGasSheetRows(rawRows);
+                        sheetDataCache.set(`${spreadsheetId}:${upperName}`, { rows: cleanedRows, timestamp: Date.now() });
+                        if (shouldUseSupabasePrimarySync() && !supabaseMirrorState.bootstrappingSheets.has(upperName)) {
+                          supabaseMirrorState.bootstrappingSheets.add(upperName);
+                          mirrorRecordsToSupabase(canonical, cleanedRows, { forceEvenIfStandby: true, replaceSheet: true })
+                            .catch(() => {})
+                            .finally(() => supabaseMirrorState.bootstrappingSheets.delete(upperName));
+                        }
+                        const merged = mergeWithRecentUpdates(upperName, cleanedRows);
+                        sheetMap[canonical] = merged;
+                        if (canonical !== upperName) sheetMap[upperName] = merged;
+                        if (sourceTag === "server-ram-cache-instant") sourceTag = "apps-script-live";
+                        return;
+                      }
+                    } catch {}
+                  }
+                  const fallback = mergeWithRecentUpdates(upperName, []);
+                  sheetDataCache.set(`${spreadsheetId}:${upperName}`, { rows: [], timestamp: Date.now() });
+                  sheetMap[canonical] = fallback;
+                  if (canonical !== upperName) sheetMap[upperName] = fallback;
+                })
+              );
+            }
+          }
+        }
+
+        const totalRows = Object.entries(sheetMap).reduce((sum, [k, v]) => {
+          return k === k.toUpperCase() && Array.isArray(v) ? sum + v.length : sum;
+        }, 0);
+
+        const payload = {
+          success: true,
+          status: "success",
+          data: sheetMap,
+          sheetCount: requestedSheets.length,
+          totalRows,
+          source: sourceTag
+        };
+        const gzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+          zlib.gzip(Buffer.from(JSON.stringify(payload), "utf8"), { level: 6 }, (err, buf) => {
+            resolveGzip(err ? undefined : buf);
+          });
+        });
+
+        const builtAt = Date.now();
+        syncSheetsResponseCache.set(batchCacheKey, {
+          spreadsheetId,
+          sheetsUpper: sortedUpper,
+          payload,
+          gzipBuffer,
+          timestamp: builtAt
+        });
+        return { payload, gzipBuffer };
+      })();
+      if (!forceRefresh) {
+        inFlightSyncSheetsPromises.set(batchCacheKey, inFlightBatch);
+      }
+    }
+
+    let resolvedBatch: { payload: any; gzipBuffer?: Buffer };
+    try {
+      resolvedBatch = await inFlightBatch;
+    } finally {
+      if (inFlightSyncSheetsPromises.get(batchCacheKey) === inFlightBatch) {
+        inFlightSyncSheetsPromises.delete(batchCacheKey);
+      }
+    }
+
+    return sendJsonMaybePreGzipped(req, res, resolvedBatch.payload, resolvedBatch.gzipBuffer);
+  } catch (error: any) {
+    console.warn("Sync Sheets handled exception:", error?.message);
+    return res.status(500).json({ success: false, error: error?.message || "Failed to sync requested sheets" });
   }
 });
 
@@ -8751,29 +9511,53 @@ app.get("/api/sync-all-sheets", async (req, res) => {
     const scriptUrl = normalizeProductionGasUrl(String(req.query.scriptUrl || readSettings().scriptUrl || DEFAULT_SETTINGS.scriptUrl || "").trim());
     const forceRefresh = req.query.force === 'true' || req.query.force === '1';
     const bypassRecent = req.query.bypassRecent === 'true' || req.query.bypassRecent === '1';
+    const isLite = req.query.lite === 'true' || req.query.lite === '1';
 
     if (bypassRecent) {
       bulkSyncCache = null;
       recentSheetUpdates.clear();
     } else if (bulkSyncCache && bulkSyncCache.spreadsheetId === spreadsheetId) {
       const bulkAge = Date.now() - bulkSyncCache.timestamp;
-      if ((!forceRefresh && bulkAge < 60000) || (forceRefresh && bulkAge < 10000)) {
-        return res.json({
-          success: true,
-          status: "success",
-          data: bulkSyncCache.sheetMap,
-          sheetCount: bulkSyncCache.sheetCount,
-          totalRows: bulkSyncCache.totalRows,
-          source: forceRefresh ? "server-ram-cache-coalesced" : "server-ram-cache-instant"
-        });
+      const cacheFresh = (!forceRefresh && bulkAge < 60000) || (forceRefresh && bulkAge < 10000);
+      if (cacheFresh) {
+        if (isLite) {
+          const liteData = bulkSyncCache.isLite ? bulkSyncCache.sheetMap : bulkSyncCache.liteSheetMap;
+          const liteCount = bulkSyncCache.isLite ? bulkSyncCache.sheetCount : (bulkSyncCache.liteSheetCount ?? bulkSyncCache.sheetCount);
+          const liteRows = bulkSyncCache.isLite ? bulkSyncCache.totalRows : (bulkSyncCache.liteTotalRows ?? bulkSyncCache.totalRows);
+          const liteGzip = bulkSyncCache.isLite ? bulkSyncCache.gzipBuffer : bulkSyncCache.liteGzipBuffer;
+          if (liteData) {
+            return sendJsonMaybePreGzipped(req, res, {
+              success: true,
+              status: "success",
+              data: liteData,
+              sheetCount: liteCount,
+              totalRows: liteRows,
+              source: forceRefresh ? "server-ram-cache-coalesced" : "server-ram-cache-instant"
+            }, liteGzip);
+          }
+        } else if (!bulkSyncCache.isLite) {
+          return sendJsonMaybePreGzipped(req, res, {
+            success: true,
+            status: "success",
+            data: bulkSyncCache.sheetMap,
+            sheetCount: bulkSyncCache.sheetCount,
+            totalRows: bulkSyncCache.totalRows,
+            source: forceRefresh ? "server-ram-cache-coalesced" : "server-ram-cache-instant"
+          }, bulkSyncCache.gzipBuffer);
+        }
       }
     }
 
-    let activeBulkPromise = !bypassRecent ? inFlightBulkSyncPromise : null;
+    let activeBulkPromise = !bypassRecent
+      ? (isLite ? (inFlightBulkSyncPromise || inFlightBulkLitePromise) : inFlightBulkSyncPromise)
+      : null;
+
     if (!activeBulkPromise) {
       activeBulkPromise = (async () => {
         if (shouldUseSupabasePrimarySync()) {
-          const allSb = await readAllSheetsFromSupabase();
+          const allSb = await readAllSheetsFromSupabase(
+            isLite ? { excludeSheets: Array.from(LITE_EXCLUDED_SHEETS) } : undefined
+          );
           if (allSb && allSb.totalRows > 0) {
             const now = Date.now();
             for (const [sKey, sRows] of Object.entries(allSb.sheetMap)) {
@@ -8785,13 +9569,65 @@ app.get("/api/sync-all-sheets", async (req, res) => {
                 sheetDataCache.set(`${spreadsheetId}:${up}`, { rows: merged, timestamp: now });
               }
             }
+            const sourceLabel = `supabase-primary-${allSb.via}${isLite ? "-lite" : ""}`;
+            const payloadForGzip = {
+              success: true,
+              status: "success",
+              data: allSb.sheetMap,
+              sheetCount: allSb.sheetCount,
+              totalRows: allSb.totalRows,
+              source: sourceLabel
+            };
+            const gzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+              zlib.gzip(Buffer.from(JSON.stringify(payloadForGzip), "utf8"), { level: 6 }, (err, buf) => {
+                resolveGzip(err ? undefined : buf);
+              });
+            });
+
+            if (isLite) {
+              const resultObj = {
+                spreadsheetId,
+                sheetMap: allSb.sheetMap,
+                sheetCount: allSb.sheetCount,
+                totalRows: allSb.totalRows,
+                timestamp: now,
+                source: sourceLabel,
+                isLite: true,
+                gzipBuffer
+              };
+              if (!bulkSyncCache || bulkSyncCache.isLite) {
+                bulkSyncCache = resultObj;
+              }
+              return resultObj;
+            }
+
+            const { liteMap, liteSheetCount, liteTotalRows } = buildLiteSheetProjection(allSb.sheetMap);
+            const litePayload = {
+              success: true,
+              status: "success",
+              data: liteMap,
+              sheetCount: liteSheetCount,
+              totalRows: liteTotalRows,
+              source: `${sourceLabel}-lite`
+            };
+            const liteGzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+              zlib.gzip(Buffer.from(JSON.stringify(litePayload), "utf8"), { level: 6 }, (err, buf) => {
+                resolveGzip(err ? undefined : buf);
+              });
+            });
             const resultObj = {
               spreadsheetId,
               sheetMap: allSb.sheetMap,
               sheetCount: allSb.sheetCount,
               totalRows: allSb.totalRows,
               timestamp: now,
-              source: `supabase-primary-${allSb.via}`
+              source: sourceLabel,
+              isLite: false,
+              gzipBuffer,
+              liteSheetMap: liteMap,
+              liteSheetCount,
+              liteTotalRows,
+              liteGzipBuffer
             };
             bulkSyncCache = resultObj;
             return resultObj;
@@ -8799,7 +9635,9 @@ app.get("/api/sync-all-sheets", async (req, res) => {
         }
 
         const gids = await getOrFetchSheetGids(spreadsheetId);
-        const sheetEntries = Object.entries(gids);
+        const sheetEntries = Object.entries(gids).filter(([sheetName]) =>
+          !isLite || !LITE_EXCLUDED_SHEETS.has(sheetName.toUpperCase())
+        );
         if (sheetEntries.length === 0) {
           return null;
         }
@@ -8863,15 +9701,23 @@ app.get("/api/sync-all-sheets", async (req, res) => {
         const resultObj = {
           spreadsheetId,
           sheetMap,
-          sheetCount: Object.keys(gids).length,
+          sheetCount: sheetEntries.length,
           totalRows,
           timestamp: Date.now(),
-          source: "google-sheets-csv-fast"
+          source: isLite ? "google-sheets-csv-fast-lite" : "google-sheets-csv-fast",
+          isLite
         };
-        bulkSyncCache = resultObj;
+        if (!isLite || !bulkSyncCache || bulkSyncCache.isLite) {
+          bulkSyncCache = resultObj;
+        }
         return resultObj;
       })();
-      inFlightBulkSyncPromise = activeBulkPromise;
+
+      if (isLite) {
+        inFlightBulkLitePromise = activeBulkPromise;
+      } else {
+        inFlightBulkSyncPromise = activeBulkPromise;
+      }
     }
 
     let bulkRes: any = null;
@@ -8881,20 +9727,34 @@ app.get("/api/sync-all-sheets", async (req, res) => {
       if (inFlightBulkSyncPromise === activeBulkPromise) {
         inFlightBulkSyncPromise = null;
       }
+      if (inFlightBulkLitePromise === activeBulkPromise) {
+        inFlightBulkLitePromise = null;
+      }
     }
 
     if (!bulkRes) {
       return res.status(404).json({ success: false, error: "Tidak dapat menemukan GID sheet dari Google Spreadsheet." });
     }
 
-    res.json({
+    if (isLite && !bulkRes.isLite && bulkRes.liteSheetMap) {
+      return sendJsonMaybePreGzipped(req, res, {
+        success: true,
+        status: "success",
+        data: bulkRes.liteSheetMap,
+        sheetCount: bulkRes.liteSheetCount,
+        totalRows: bulkRes.liteTotalRows,
+        source: bulkRes.source || "google-sheets-csv-fast"
+      }, bulkRes.liteGzipBuffer);
+    }
+
+    return sendJsonMaybePreGzipped(req, res, {
       success: true,
       status: "success",
       data: bulkRes.sheetMap,
       sheetCount: bulkRes.sheetCount,
       totalRows: bulkRes.totalRows,
       source: bulkRes.source || "google-sheets-csv-fast"
-    });
+    }, bulkRes.gzipBuffer);
   } catch (error: any) {
     console.warn("Sync All Sheets handled exception:", error?.message);
     res.status(500).json({ success: false, error: error?.message || "Failed to sync all sheets" });
@@ -12226,8 +13086,9 @@ app.post("/api/penugasan/submit", async (req, res) => {
     const nowIso = new Date().toISOString();
 
     const tugasId = String(submission.TugasID || submission.tugasId || "").trim();
+    const kodeSubTugas = String(submission.KodeSubTugas || submission.kodeSubTugas || "").trim();
     const nisn = cleanNisnValue(submission.NISN || submission.nisn || submission.SiswaID || submission.siswaId);
-    const siswaId = String(submission.SiswaID || nisn).trim();
+    const siswaId = String(submission.SiswaID || nisn).replace(/^SIS_/, "").trim();
     const nama = String(submission.NamaSiswa || submission.namaSiswa || "Siswa").trim();
     const kelas = String(submission.Kelas || submission.kelas || "").trim();
     const mapel = String(submission.Mapel || submission.mapel || "Penugasan").trim();
@@ -12237,141 +13098,169 @@ app.post("/api/penugasan/submit", async (req, res) => {
       return res.status(400).json({ success: false, error: "TugasID dan NISN/SiswaID wajib diisi." });
     }
 
-    const [existingSubs, existingDrafts] = await Promise.all([
-      getFullSheetRows("PENGUMPULAN_TUGAS", spreadsheetId, scriptUrl, { preferCacheMs: 25000 }).catch(() => []),
-      getFullSheetRows("DRAFT_JAWABAN", spreadsheetId, scriptUrl, { preferCacheMs: 25000 }).catch(() => [])
+    const targetTaskIds = new Set<string>(
+      [tugasId, kodeSubTugas]
+        .map((v) => v.trim().toLowerCase())
+        .filter((v) => Boolean(v) && v !== "-")
+    );
+    const stuVariants = new Set<string>([
+      ...normalizeStudentDigitsVariants(nisn),
+      ...normalizeStudentDigitsVariants(siswaId)
     ]);
 
-    const nextDrafts = pruneAndDedupeDraftRows(existingDrafts, [tugasId], [nisn, siswaId]);
-    const draftsChanged = nextDrafts.length !== existingDrafts.length;
+    const resultPayload = await withSheetWriteLock(`PENGUMPULAN_TUGAS:${spreadsheetId}`, async () => {
+      const [existingSubs, existingDrafts] = await Promise.all([
+        getFullSheetRows("PENGUMPULAN_TUGAS", spreadsheetId, scriptUrl, { preferCacheMs: 0, csvFirst: false }).catch(() => []),
+        getFullSheetRows("DRAFT_JAWABAN", spreadsheetId, scriptUrl, { preferCacheMs: 0, csvFirst: false }).catch(() => [])
+      ]);
 
-    const existingIdx = existingSubs.findIndex(
-      (s: any) =>
-        String(s.TugasID || s.tugasId || "") === tugasId &&
-        cleanNisnValue(s.NISN || s.nisn || s.SiswaID) === nisn
-    );
+      const nextDrafts = pruneAndDedupeDraftRows(existingDrafts, [tugasId, kodeSubTugas].filter(Boolean), [nisn, siswaId]);
+      const draftsChanged = nextDrafts.length !== existingDrafts.length;
 
-    const useSbPrimary = shouldUseSupabasePrimarySync();
+      const existingIdx = existingSubs.findIndex((s: any) => {
+        if (!s) return false;
+        const sTaskIds = [s.TugasID, s.tugasId, s.KodeSubTugas, s.kodeSubTugas]
+          .map((v) => String(v || "").trim().toLowerCase())
+          .filter(Boolean);
+        if (!sTaskIds.some((tid) => targetTaskIds.has(tid))) return false;
+        const sStu = [
+          ...normalizeStudentDigitsVariants(s.NISN || s.nisn),
+          ...normalizeStudentDigitsVariants(String(s.SiswaID || s.siswaId || "").replace(/^SIS_/, ""))
+        ];
+        if (sStu.some((sv) => stuVariants.has(sv))) return true;
+        const sNama = String(s.NamaSiswa || s.namaSiswa || "").trim().toLowerCase();
+        return Boolean(nama && sNama && nama.toLowerCase() === sNama && sStu.length === 0);
+      });
 
-    if (existingIdx >= 0 && !allowOverwrite) {
-      if (draftsChanged) {
-        recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
-        sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
-        if (useSbPrimary) {
-          await mirrorRecordsToSupabase("DRAFT_JAWABAN", nextDrafts, { forceEvenIfStandby: true, replaceSheet: true }).catch(() => {});
-          if (scriptUrl) {
+      const useSbPrimary = shouldUseSupabasePrimarySync();
+
+      if (existingIdx >= 0 && !allowOverwrite) {
+        const existingRow = existingSubs[existingIdx];
+        const existingStatus = String(existingRow?.Status || existingRow?.status || "").trim().toUpperCase();
+        const isActuallySubmitted = existingStatus !== "BELUM MENGUMPULKAN" && existingStatus !== "BELUM DIKERJAKAN" && existingStatus !== "SEDANG_DIKERJAKAN";
+        if (isActuallySubmitted) {
+          if (draftsChanged) {
+            recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
+            sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
+            if (useSbPrimary) {
+              await mirrorRecordsToSupabase("DRAFT_JAWABAN", nextDrafts, { forceEvenIfStandby: true, replaceSheet: true }).catch(() => {});
+              if (scriptUrl) {
+                enqueueGasSheetBackup("DRAFT_JAWABAN", spreadsheetId, scriptUrl, nextDrafts, nextDrafts.length === 0, 1200);
+              }
+            } else {
+              safeFetchGAS(scriptUrl, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
+                body: JSON.stringify({
+                  action: "syncData",
+                  table: "DRAFT_JAWABAN",
+                  data: nextDrafts,
+                  spreadsheetId,
+                  ...(nextDrafts.length === 0 ? { forceTruncate: true, forceWipeEmpty: true } : {})
+                })
+              }, 20000).catch(() => {});
+            }
+          }
+          return {
+            success: true,
+            alreadySubmitted: true,
+            message: "Pengumpulan tugas sudah tercatat sebelumnya.",
+            record: existingRow
+          };
+        }
+      }
+
+      const recordId = String(submission.PengumpulanID || submission.id || `KUMPUL-${tugasId}-${nisn}`);
+      const rowToSave = {
+        PengumpulanID: recordId,
+        TugasID: tugasId,
+        KodeSubTugas: kodeSubTugas || tugasId,
+        JudulTugas: judul,
+        Mapel: mapel,
+        SiswaID: siswaId || nisn,
+        NISN: "'" + nisn,
+        NamaSiswa: nama,
+        Kelas: kelas,
+        SkorObjektif: Number(submission.SkorObjektif ?? submission.objectivePoints ?? 0),
+        SkorEsai: submission.SkorEsai !== undefined && submission.SkorEsai !== null ? Number(submission.SkorEsai) : "",
+        NilaiAkhir: Number(submission.NilaiAkhir ?? submission.finalScore ?? 0),
+        StatusPenilaianEsai: submission.StatusPenilaianEsai || "TERDINILAI_AI",
+        AlasanNilaiAi: submission.AlasanNilaiAi || "",
+        Status: submission.Status || "SELESAI",
+        AnswersJSON: typeof submission.AnswersJSON === "string" ? submission.AnswersJSON : JSON.stringify(submission.answers || {}),
+        WaktuMulai: submission.WaktuMulai || nowIso,
+        WaktuKumpul: nowIso,
+        UpdatedAt: nowIso
+      };
+
+      const nextSubs = [...existingSubs];
+      if (existingIdx >= 0) nextSubs[existingIdx] = { ...nextSubs[existingIdx], ...rowToSave };
+      else nextSubs.push(rowToSave);
+
+      recentSheetUpdates.set("PENGUMPULAN_TUGAS", { rows: nextSubs, timestamp: Date.now() });
+      sheetDataCache.set(`${spreadsheetId}:PENGUMPULAN_TUGAS`, { rows: nextSubs, timestamp: Date.now() });
+
+      if (useSbPrimary) {
+        await Promise.allSettled([
+          mirrorRecordsToSupabase("PENGUMPULAN_TUGAS", [rowToSave], { forceEvenIfStandby: true, replaceSheet: false }),
+          ...(draftsChanged
+            ? [mirrorRecordsToSupabase("DRAFT_JAWABAN", nextDrafts, { forceEvenIfStandby: true, replaceSheet: true })]
+            : [])
+        ]);
+        if (draftsChanged) {
+          recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
+          sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
+        }
+        if (scriptUrl) {
+          enqueueGasSheetBackup("PENGUMPULAN_TUGAS", spreadsheetId, scriptUrl, nextSubs, false, 1000);
+          if (draftsChanged) {
             enqueueGasSheetBackup("DRAFT_JAWABAN", spreadsheetId, scriptUrl, nextDrafts, nextDrafts.length === 0, 1200);
           }
-        } else {
+        }
+      } else {
+        const pushPromises: Promise<any>[] = [
           safeFetchGAS(scriptUrl, {
             method: "POST",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({
               action: "syncData",
-              table: "DRAFT_JAWABAN",
-              data: nextDrafts,
-              spreadsheetId,
-              ...(nextDrafts.length === 0 ? { forceTruncate: true, forceWipeEmpty: true } : {})
+              table: "PENGUMPULAN_TUGAS",
+              data: nextSubs,
+              spreadsheetId
             })
-          }, 20000).catch(() => {});
-        }
-      }
-      return res.json({
-        success: true,
-        alreadySubmitted: true,
-        message: "Pengumpulan tugas sudah tercatat sebelumnya.",
-        record: existingSubs[existingIdx]
-      });
-    }
+          }, 25000)
+        ];
 
-    const recordId = String(submission.PengumpulanID || submission.id || `KUMPUL-${tugasId}-${nisn}`);
-    const rowToSave = {
-      PengumpulanID: recordId,
-      TugasID: tugasId,
-      KodeSubTugas: submission.KodeSubTugas || submission.kodeSubTugas || tugasId,
-      JudulTugas: judul,
-      Mapel: mapel,
-      SiswaID: siswaId || nisn,
-      NISN: "'" + nisn,
-      NamaSiswa: nama,
-      Kelas: kelas,
-      SkorObjektif: Number(submission.SkorObjektif ?? submission.objectivePoints ?? 0),
-      SkorEsai: submission.SkorEsai !== undefined && submission.SkorEsai !== null ? Number(submission.SkorEsai) : "",
-      NilaiAkhir: Number(submission.NilaiAkhir ?? submission.finalScore ?? 0),
-      StatusPenilaianEsai: submission.StatusPenilaianEsai || "TERDINILAI_AI",
-      AlasanNilaiAi: submission.AlasanNilaiAi || "",
-      Status: submission.Status || "SELESAI",
-      AnswersJSON: typeof submission.AnswersJSON === "string" ? submission.AnswersJSON : JSON.stringify(submission.answers || {}),
-      WaktuMulai: submission.WaktuMulai || nowIso,
-      WaktuKumpul: nowIso,
-      UpdatedAt: nowIso
-    };
-
-    const nextSubs = [...existingSubs];
-    if (existingIdx >= 0) nextSubs[existingIdx] = { ...nextSubs[existingIdx], ...rowToSave };
-    else nextSubs.push(rowToSave);
-
-    recentSheetUpdates.set("PENGUMPULAN_TUGAS", { rows: nextSubs, timestamp: Date.now() });
-    sheetDataCache.set(`${spreadsheetId}:PENGUMPULAN_TUGAS`, { rows: nextSubs, timestamp: Date.now() });
-
-    if (useSbPrimary) {
-      await Promise.allSettled([
-        mirrorRecordsToSupabase("PENGUMPULAN_TUGAS", [rowToSave], { forceEvenIfStandby: true, replaceSheet: false }),
-        ...(draftsChanged
-          ? [mirrorRecordsToSupabase("DRAFT_JAWABAN", nextDrafts, { forceEvenIfStandby: true, replaceSheet: true })]
-          : [])
-      ]);
-      if (draftsChanged) {
-        recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
-        sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
-      }
-      if (scriptUrl) {
-        enqueueGasSheetBackup("PENGUMPULAN_TUGAS", spreadsheetId, scriptUrl, nextSubs, false, 1000);
         if (draftsChanged) {
-          enqueueGasSheetBackup("DRAFT_JAWABAN", spreadsheetId, scriptUrl, nextDrafts, nextDrafts.length === 0, 1200);
+          recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
+          sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
+          pushPromises.push(
+            safeFetchGAS(scriptUrl, {
+              method: "POST",
+              headers: { "Content-Type": "text/plain;charset=utf-8" },
+              body: JSON.stringify({
+                action: "syncData",
+                table: "DRAFT_JAWABAN",
+                data: nextDrafts,
+                spreadsheetId,
+                ...(nextDrafts.length === 0 ? { forceTruncate: true, forceWipeEmpty: true } : {})
+              })
+            }, 20000)
+          );
         }
-      }
-    } else {
-      const pushPromises: Promise<any>[] = [
-        safeFetchGAS(scriptUrl, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            action: "syncData",
-            table: "PENGUMPULAN_TUGAS",
-            data: nextSubs,
-            spreadsheetId
-          })
-        }, 25000)
-      ];
 
-      if (draftsChanged) {
-        recentSheetUpdates.set("DRAFT_JAWABAN", { rows: nextDrafts, timestamp: Date.now() });
-        sheetDataCache.set(`${spreadsheetId}:DRAFT_JAWABAN`, { rows: nextDrafts, timestamp: Date.now() });
-        pushPromises.push(
-          safeFetchGAS(scriptUrl, {
-            method: "POST",
-            headers: { "Content-Type": "text/plain;charset=utf-8" },
-            body: JSON.stringify({
-              action: "syncData",
-              table: "DRAFT_JAWABAN",
-              data: nextDrafts,
-              spreadsheetId,
-              ...(nextDrafts.length === 0 ? { forceTruncate: true, forceWipeEmpty: true } : {})
-            })
-          }, 20000)
-        );
+        await Promise.allSettled(pushPromises);
       }
 
-      await Promise.allSettled(pushPromises);
-    }
-
-    return res.json({
-      success: true,
-      id: recordId,
-      record: rowToSave,
-      message: `Pengumpulan tugas "${judul}" berhasil disimpan ke server.`
+      return {
+        success: true,
+        id: recordId,
+        record: rowToSave,
+        message: `Pengumpulan tugas "${judul}" berhasil disimpan ke server.`
+      };
     });
+
+    return res.json(resultPayload);
   } catch (err: any) {
     console.error("[Penugasan Submit Error]:", err);
     return res.status(500).json({ success: false, error: err?.message || "Gagal menyimpan pengumpulan tugas." });

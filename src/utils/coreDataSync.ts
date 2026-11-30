@@ -2,7 +2,7 @@ import { db } from '../data/db';
 import { useStore, cleanStudentClass } from '../store';
 import { ensureAdminSessionToken } from '../lib/adminSession';
 import { syncUserAccountsFromMasterData } from './studentSyncHelper';
-import { pullSpecificSheetFromGas, pullAllSheetsFromGas } from './gasSync';
+import { pullSpecificSheetFromGas, pullAllSheetsFromGas, pullSpecificSheetsBatch } from './gasSync';
 import { 
   normalizePembayaranRow, 
   deduplicatePembayaranList, 
@@ -75,9 +75,13 @@ export async function syncCoreSpreadsheetData(options?: { force?: boolean }): Pr
 
   inFlightCoreSyncPromise = (async (): Promise<CoreSyncResult> => {
   try {
-    // 1. Coba tarik serentak 1-request (/api/sync-all-sheets) agar tidak menumpuk 8 request GAS paralel
+    // 1. Tarik KHUSUS 9 tabel inti saja (/api/sync-sheets) agar tidak mengunduh ~23MB tabel CBT/Audit Log yang tidak diperlukan di sini
     const pullOpts = { force: options?.force };
-    const bulkResult = await pullAllSheetsFromGas(undefined, pullOpts).catch(() => ({ success: false, data: undefined }));
+    const coreTables = ['SISWA', 'GURU', 'PEMBAYARAN', 'INVOICE', 'TAGIHAN', 'TABUNGAN', 'BIAYA', 'KAS', 'ABSENSI'];
+    let bulkResult = await pullSpecificSheetsBatch(coreTables, pullOpts).catch(() => ({ success: false, data: undefined }));
+    if (!bulkResult?.success || !bulkResult.data) {
+      bulkResult = await pullAllSheetsFromGas(undefined, { ...pullOpts, lite: true }).catch(() => ({ success: false, data: undefined }));
+    }
     const bulkMap = (bulkResult?.success && bulkResult.data && typeof bulkResult.data === 'object') ? bulkResult.data : null;
 
     const pickFromBulkOrPull = async (sheetKey: string): Promise<PromiseSettledResult<{ success: boolean; data?: any[]; message: string }>> => {

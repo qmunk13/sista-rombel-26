@@ -55,7 +55,7 @@ export default function Dashboard() {
     try {
       const [res] = await Promise.all([
         syncCoreSpreadsheetData({ force: true }),
-        autoSyncEngine.pullAndApplyAllSheets({ force: true, silent: true })
+        autoSyncEngine.pullAndApplyAllSheets({ force: true, silent: true, lite: true })
       ]);
       if (res.success) {
         setSyncFeedback({ type: 'success', text: `Sinkronisasi berhasil! ${res.counts.siswa} Siswa, ${res.counts.tagihan} Tagihan, ${res.counts.tabungan} Tabungan terdata.` });
@@ -174,17 +174,22 @@ export default function Dashboard() {
   const [dbVersion, setDbVersion] = useState(0);
 
   useEffect(() => {
-    const handleDbUpdate = () => setDbVersion(v => v + 1);
+    let debounceTimer: any = null;
+    const handleDbUpdate = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        setDbVersion(v => v + 1);
+      }, 80);
+    };
     window.addEventListener('erp-db-updated', handleDbUpdate);
     window.addEventListener('erp-db-synced', handleDbUpdate);
     window.addEventListener('erp-keuangan-cleared', handleDbUpdate);
 
-    // Sinkronkan ulang secara menyeluruh saat Menu Utama dibuka agar 100% akurat sesuai Spreadsheet
-    syncCoreSpreadsheetData({ force: true })
-      .then(() => autoSyncEngine.pullAndApplyAllSheets({ force: true, silent: true }))
-      .catch(() => {});
+    // Gunakan cache freshness agar perpindahan tab ke Dashboard berjalan instan tanpa mengunduh ulang seluruh sheet
+    syncCoreSpreadsheetData({ force: false }).catch(() => {});
 
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       window.removeEventListener('erp-db-updated', handleDbUpdate);
       window.removeEventListener('erp-db-synced', handleDbUpdate);
       window.removeEventListener('erp-keuangan-cleared', handleDbUpdate);

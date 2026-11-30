@@ -37,7 +37,10 @@ import {
   listActiveStudentDrafts,
   getOfflineSubmissionQueue,
   flushOfflineSubmissionQueue,
-  registerOfflineReconnectSync
+  registerOfflineReconnectSync,
+  getRecentLocalPenugasanResults,
+  mergeRemoteWithLocalPenugasanResults,
+  persistPenugasanResultLocally
 } from '../services/examDraftSyncService';
 import {
   getRecentLocalCbtResults,
@@ -164,6 +167,7 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
   const [activeQuizModalItem, setActiveQuizModalItem] = useState<any | null>(null);
   const [activeSimulasiPlayerTask, setActiveSimulasiPlayerTask] = useState<any | null>(null);
   const [checkingCbtExamId, setCheckingCbtExamId] = useState<string | null>(null);
+  const [checkingTugasId, setCheckingTugasId] = useState<string | null>(null);
 
   // Photo management state
   const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
@@ -289,6 +293,19 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
           }
         })
         .catch(() => {});
+
+      fetch(`/api/sheet-data/PENGUMPULAN_TUGAS?${freshQs}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(json => {
+          if (Array.isArray(json?.data)) {
+            const mergedSubs = mergeRemoteWithLocalPenugasanResults(json.data);
+            db.set('PENGUMPULAN_TUGAS', mergedSubs, { skipPush: true });
+            db.set('hasil_tugas_kbm', mergedSubs, { skipPush: true });
+            db.set('assignment_submissions', mergedSubs, { skipPush: true });
+            setDataRefreshTrigger(prev => prev + 1);
+          }
+        })
+        .catch(() => {});
     }
 
     const handleUpdate = () => {
@@ -340,6 +357,33 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
       }
       if (changed) setDataRefreshTrigger(prev => prev + 1);
     }).catch(() => {});
+  }, [activeTab, settings?.spreadsheetId, settings?.scriptUrl]);
+
+  const lastTugasTabPullRef = useRef<number>(0);
+  useEffect(() => {
+    if (activeTab !== 'tugas-materi') return;
+    const now = Date.now();
+    if (now - lastTugasTabPullRef.current < 8000) return;
+    lastTugasTabPullRef.current = now;
+
+    const spreadsheetId = settings?.spreadsheetId || DEFAULT_APP_CONFIG.spreadsheetId;
+    const scriptUrl = (settings?.scriptUrl || (settings as any)?.gasUrl || DEFAULT_APP_CONFIG.scriptUrl || '').trim();
+    const params = new URLSearchParams({ force: 'true' });
+    if (spreadsheetId) params.set('spreadsheetId', spreadsheetId);
+    if (scriptUrl) params.set('scriptUrl', scriptUrl);
+
+    fetch(`/api/sheet-data/PENGUMPULAN_TUGAS?${params.toString()}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(json => {
+        if (Array.isArray(json?.data)) {
+          const mergedSubs = mergeRemoteWithLocalPenugasanResults(json.data);
+          db.set('PENGUMPULAN_TUGAS', mergedSubs, { skipPush: true });
+          db.set('hasil_tugas_kbm', mergedSubs, { skipPush: true });
+          db.set('assignment_submissions', mergedSubs, { skipPush: true });
+          setDataRefreshTrigger(prev => prev + 1);
+        }
+      })
+      .catch(() => {});
   }, [activeTab, settings?.spreadsheetId, settings?.scriptUrl]);
 
   // Robust student matcher that handles leading zero differences and exact identification
@@ -945,15 +989,22 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
     const myClass = currentStudent.class;
     
     // Deduplicate by ID & session signature
+    const normalizeDateSig = (v: any) => {
+      const s = String(v || '').trim().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+      const m = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+      if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+      return s.toLowerCase();
+    };
     const map = new Map<string, any>();
     const seenSignatures = new Set<string>();
     allUjian.forEach(u => {
-      const id = String(u.UjianID || u.ujianId || u.id || u.examId || '').trim();
+      const id = String(u.UjianID || u.ujianId || u.JadwalUjianID || u.jadwalUjianId || u.id || u.examId || '').trim();
       if (id.startsWith('SIM-') || u.isSimulation || u.isDummy) return;
-      const mapelName = String(u.Mapel || u.mapel || u.nama || u.NamaUjian || '').trim().toLowerCase();
+      const mapelName = String(u.Mapel || u.mapel || u.nama || u.NamaUjian || '').trim().toLowerCase().replace(/\s+/g, ' ');
       const rawK = String(u.Kelas || u.kelas || '').trim().toLowerCase();
-      const tglStr = String(u.tgl || u.Tanggal || u.tanggal || u.tglDisplay || '').trim();
-      const jamStr = String(u.jamMulai || u.JamMulai || '').trim();
+      const tglStr = normalizeDateSig(u.tgl || u.Tanggal || u.tanggal || u.tglDisplay);
+      const jamStr = String(u.jamMulai || u.JamMulai || '').trim().slice(0, 5);
       const sig = `${mapelName}|${rawK}|${tglStr}|${jamStr}`;
 
       if (!id && sig === '|||') return;
@@ -1002,12 +1053,13 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
       const rawStatus = String(u.Status || u.status || 'Aktif').trim();
       if (rawStatus.toUpperCase() === 'DRAFT') return;
 
+      const jadwalIdVal = String(u.IdJadwal || u.idJadwal || u.JadwalUjianID || u.jadwalUjianId || u.JadwalID || u.jadwalId || '').trim();
       map.set(lookupKey, {
         id: lookupKey,
         ujianId: id,
         UjianID: String(u.UjianID || u.ujianId || id || '').trim(),
-        idJadwal: String(u.IdJadwal || u.idJadwal || '').trim(),
-        IdJadwal: String(u.IdJadwal || u.idJadwal || '').trim(),
+        idJadwal: jadwalIdVal,
+        IdJadwal: jadwalIdVal,
         bankSoalId: String(u.BankSoalID || u.bankSoalId || '').trim(),
         BankSoalID: String(u.BankSoalID || u.bankSoalId || '').trim(),
         nama: u.NamaUjian || u.namaUjian || u.nama || u.JudulUjian || u.judulUjian || u.judul || `Ujian CBT ${u.Mapel || u.mapel || 'KBM'}`,
@@ -1303,6 +1355,10 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
     const fromKbmSubs = (db.get('hasil_tugas_kbm') as any[]) || [];
     const fromAssignSubs = (db.get('assignment_submissions') as any[]) || [];
     const fromOldSubs = (db.get('tugas_submissions') as any[]) || [];
+    const fromRecentLocal = getRecentLocalPenugasanResults();
+    const fromOfflineSubs = getOfflineSubmissionQueue()
+      .filter((q) => q.mode === 'penugasan' && q.payload)
+      .map((q) => q.payload);
 
     const validSubmittedStatuses = new Set([
       'SUDAH MENGUMPULKAN',
@@ -1314,7 +1370,7 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
     ]);
 
     const list: any[] = [];
-    [...fromPengumpulan, ...fromPengumpulanLower, ...fromKbmSubs, ...fromAssignSubs, ...fromOldSubs].forEach(s => {
+    [...fromRecentLocal, ...fromOfflineSubs, ...fromPengumpulan, ...fromPengumpulanLower, ...fromKbmSubs, ...fromAssignSubs, ...fromOldSubs].forEach(s => {
       const isMySub = matchStudentRow(s, currentStudent);
       const upperStatus = String(s.status || s.Status || '').trim().toUpperCase();
       const rawScore = s.NilaiAkhir ?? s.nilaiAkhir ?? s.Nilai ?? s.nilai;
@@ -4587,17 +4643,111 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             <button
                               type="button"
-                              onClick={() => setActiveSimulasiPlayerTask(t)}
-                              className="min-h-[44px] px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                              disabled={checkingTugasId === String(t.id)}
+                              onClick={async () => {
+                                const alreadyDone = getStudentSubmission(t);
+                                if (alreadyDone) {
+                                  Swal.fire({
+                                    icon: 'info',
+                                    title: 'Tugas Sudah Dikumpulkan',
+                                    text: alreadyDone.nilai !== null
+                                      ? `Anda sudah mengumpulkan tugas ini dengan nilai ${alreadyDone.nilai}.`
+                                      : 'Anda sudah mengumpulkan tugas ini.',
+                                    confirmButtonColor: '#2563EB'
+                                  });
+                                  setDataRefreshTrigger(prev => prev + 1);
+                                  return;
+                                }
+                                if (navigator.onLine) {
+                                  setCheckingTugasId(String(t.id));
+                                  try {
+                                    const spreadsheetId = settings?.spreadsheetId || DEFAULT_APP_CONFIG.spreadsheetId;
+                                    const scriptUrl = (settings?.scriptUrl || (settings as any)?.gasUrl || DEFAULT_APP_CONFIG.scriptUrl || '').trim();
+                                    const checkParams = new URLSearchParams({
+                                      tugasId: String(t.id || ''),
+                                      kodeSubTugas: String(t.kodeSubTugas || ''),
+                                      nisn: String(currentStudent.nisn || ''),
+                                      siswaId: String(currentStudent.id || ''),
+                                      namaSiswa: String(currentStudent.name || currentStudent.nama || ''),
+                                      force: 'true'
+                                    });
+                                    if (spreadsheetId) checkParams.set('spreadsheetId', spreadsheetId);
+                                    if (scriptUrl) checkParams.set('scriptUrl', scriptUrl);
+                                    const resp = await fetch(`/api/penugasan/check-attempt?${checkParams.toString()}`);
+                                    const checkData = resp.ok ? await resp.json() : null;
+                                    if (checkData?.alreadyCompleted) {
+                                      if (checkData.record) persistPenugasanResultLocally(checkData.record);
+                                      setDataRefreshTrigger(prev => prev + 1);
+                                      Swal.fire({
+                                        icon: 'warning',
+                                        title: 'Tugas Sudah Diselesaikan',
+                                        text: 'Sistem mendeteksi Anda sudah mengumpulkan tugas ini sebelumnya. Tugas tidak dapat dikerjakan ulang.',
+                                        confirmButtonColor: '#2563EB'
+                                      });
+                                      return;
+                                    }
+                                  } catch {} finally {
+                                    setCheckingTugasId(null);
+                                  }
+                                }
+                                setActiveSimulasiPlayerTask(t);
+                              }}
+                              className="min-h-[44px] px-4 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl transition shadow-xs flex items-center gap-1.5 cursor-pointer"
                             >
                               <Laptop size={14} />
-                              <span>{isDraftInProgress ? 'Lanjutkan Penugasan' : 'Kerjakan Tugas'}</span>
+                              <span>{checkingTugasId === String(t.id) ? 'Memeriksa...' : isDraftInProgress ? 'Lanjutkan Penugasan' : 'Kerjakan Tugas'}</span>
                             </button>
 
                             <button
                               type="button"
-                              onClick={() => setSelectedTugasToSubmit(t)}
-                              className="min-h-[44px] px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold text-xs rounded-xl transition shadow-2xs flex items-center gap-1.5 cursor-pointer"
+                              disabled={checkingTugasId === String(t.id)}
+                              onClick={async () => {
+                                const alreadyDone = getStudentSubmission(t);
+                                if (alreadyDone) {
+                                  Swal.fire({
+                                    icon: 'info',
+                                    title: 'Tugas Sudah Dikumpulkan',
+                                    text: 'Anda sudah mengumpulkan tugas ini sebelumnya.',
+                                    confirmButtonColor: '#2563EB'
+                                  });
+                                  setDataRefreshTrigger(prev => prev + 1);
+                                  return;
+                                }
+                                if (navigator.onLine) {
+                                  setCheckingTugasId(String(t.id));
+                                  try {
+                                    const spreadsheetId = settings?.spreadsheetId || DEFAULT_APP_CONFIG.spreadsheetId;
+                                    const scriptUrl = (settings?.scriptUrl || (settings as any)?.gasUrl || DEFAULT_APP_CONFIG.scriptUrl || '').trim();
+                                    const checkParams = new URLSearchParams({
+                                      tugasId: String(t.id || ''),
+                                      kodeSubTugas: String(t.kodeSubTugas || ''),
+                                      nisn: String(currentStudent.nisn || ''),
+                                      siswaId: String(currentStudent.id || ''),
+                                      namaSiswa: String(currentStudent.name || currentStudent.nama || ''),
+                                      force: 'true'
+                                    });
+                                    if (spreadsheetId) checkParams.set('spreadsheetId', spreadsheetId);
+                                    if (scriptUrl) checkParams.set('scriptUrl', scriptUrl);
+                                    const resp = await fetch(`/api/penugasan/check-attempt?${checkParams.toString()}`);
+                                    const checkData = resp.ok ? await resp.json() : null;
+                                    if (checkData?.alreadyCompleted) {
+                                      if (checkData.record) persistPenugasanResultLocally(checkData.record);
+                                      setDataRefreshTrigger(prev => prev + 1);
+                                      Swal.fire({
+                                        icon: 'warning',
+                                        title: 'Tugas Sudah Diselesaikan',
+                                        text: 'Sistem mendeteksi Anda sudah mengumpulkan tugas ini sebelumnya.',
+                                        confirmButtonColor: '#2563EB'
+                                      });
+                                      return;
+                                    }
+                                  } catch {} finally {
+                                    setCheckingTugasId(null);
+                                  }
+                                }
+                                setSelectedTugasToSubmit(t);
+                              }}
+                              className="min-h-[44px] px-4 py-2.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-700 border border-slate-300 font-bold text-xs rounded-xl transition shadow-2xs flex items-center gap-1.5 cursor-pointer"
                             >
                               <Send size={13} />
                               <span>Kirim Bukti Foto/Teks</span>
