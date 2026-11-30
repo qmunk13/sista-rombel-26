@@ -171,7 +171,7 @@ export default function MasterBiayaTab() {
     try {
       let remoteBiaya: any[] = [];
       const fastRes = await pullSpecificSheetFromGas('BIAYA', gasUrl);
-      if (fastRes.success && Array.isArray(fastRes.data) && fastRes.data.length > 0) {
+      if (fastRes.success && Array.isArray(fastRes.data)) {
         remoteBiaya = fastRes.data;
       } else {
         const res = await pullAllSheetsFromGas(gasUrl);

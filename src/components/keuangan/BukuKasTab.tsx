@@ -120,7 +120,7 @@ export default function BukuKasTab() {
     // Auto-sync from Google Spreadsheet so KAS, TAGIHAN, PEMBAYARAN, & TABUNGAN are always up to date;
     // If Sheet KAS is still missing derived KM_ (PEMBAYARAN) or KK_ (TAGIHAN) rows,
     // automatically backfill Sheet KAS in background without reviving deleted manual rows.
-    syncCoreSpreadsheetData({ force: true })
+    syncCoreSpreadsheetData({ force: false })
       .then(async () => {
         if (cancelled) return;
         const { normKas, normTagihan, normBayar } = refreshAllFinance();

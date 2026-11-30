@@ -19,7 +19,7 @@ import { db } from '../../data/db';
 import { useStore } from '../../store';
 import { DEFAULT_APP_CONFIG } from '../../data/config';
 import { autoSyncEngine } from '../../data/autoSyncEngine';
-import { pullSpecificSheetFromGas } from '../../utils/gasSync';
+import { pullSpecificSheetFromGas, pullSpecificSheetsBatch } from '../../utils/gasSync';
 import { getAllClasses, matchClass, formatClassLabel, STANDARD_CLASSES, CLASSES } from '../../lib/utils';
 import { getMasterClassDropdown } from '../../utils/masterDropdowns';
 import { linkBankSoalToSession } from '../../utils/soalScheduleIntegration';
@@ -34,6 +34,15 @@ import {
   type BankSoalPackage
 } from '../../data/soalGenerator';
 import { JENIS_UJIAN_LIST, getJenisUjianBadge } from '../../utils/cbtExamTypes';
+import {
+  extractQuestionKey,
+  extractQuestionOptions,
+  extractQuestionText,
+  extractQuestionType,
+  mergeBankAndSheetQuestions,
+  resolvePositiveQuestionNumber,
+  serializeQuestionKey
+} from '../../utils/cbtQuestionUtils';
 import { 
   saveQuestionDirect, 
   saveBulkQuestionsDirect, 
@@ -225,91 +234,80 @@ export function normalizeBankSoal(rawList: any[]): BankSoalItem[] {
       }
     }
 
-    // Buang butir soal dummy dari paket & normalisasi butir soal
-    soalList = (soalList || []).filter(s => !isDummyQuestion(s)).map((s, sIdx) => {
-      const qTipe = s.TIPE || s.tipe || s.TipeSoal || s.Type || 'PG';
-      const rawOpts = s.Options !== undefined ? s.Options : (s.options !== undefined ? s.options : []);
-      let parsedOpts: any[] = [];
-      if (Array.isArray(rawOpts)) {
-        parsedOpts = rawOpts;
-      } else if (typeof rawOpts === 'string' && rawOpts.trim().length > 0) {
-        try { parsedOpts = JSON.parse(rawOpts); } catch { parsedOpts = []; }
-      }
+    // Buang butir soal dummy / pertanyaan kosong dari paket & normalisasi butir soal
+    soalList = (soalList || [])
+      .filter(s => !isDummyQuestion(s) && Boolean(extractQuestionText(s)))
+      .map((s, sIdx) => {
+        const qTipe = extractQuestionType(s);
+        const { parsedOptions: parsedOpts, opsiObj } = extractQuestionOptions(s);
+        const rawKunci = extractQuestionKey(s);
+        const keyStr = serializeQuestionKey(rawKunci);
+        let finalKunci: any = rawKunci;
+        if (typeof rawKunci === 'string' && (rawKunci.startsWith('[') || rawKunci.startsWith('{'))) {
+          try { finalKunci = JSON.parse(rawKunci); } catch {}
+        }
 
-      const rawKunci = s.CorrectAnswer !== undefined ? s.CorrectAnswer : (s.KunciJawaban !== undefined ? s.KunciJawaban : (s.kunci || s.kunciJawaban || 'a'));
-      let finalKunci = rawKunci;
-      if (typeof rawKunci === 'string' && (rawKunci.startsWith('[') || rawKunci.startsWith('{'))) {
-        try { finalKunci = JSON.parse(rawKunci); } catch {}
-      }
+        const qNum = resolvePositiveQuestionNumber(s, sIdx);
+        const rawDetail = String(s.SOAL_ID || s.DetailSoalID || '').trim();
+        const qId = rawDetail && !/-nan$/i.test(rawDetail) ? rawDetail : `SOAL-${id}-${qNum}`;
+        const qContent = stripQuestionTopicPrefix(extractQuestionText(s));
+        const qImg = s.GAMBAR_URL || s.GambarIlustrasiUrl || s.GambarURL || s.LinkGambar || s.gambar || s.gambarUrl || s.imageUrl || '';
+        const qBobot = Number(s.BOBOT !== undefined ? s.BOBOT : (s.Bobot !== undefined ? s.Bobot : (s.bobot || 5)));
+        const qRequired = s.IsRequired !== undefined ? (String(s.IsRequired).toUpperCase() === 'TRUE' || s.IsRequired === true) : true;
 
-      let opsiObj = s.opsi || {
-        a: s.PilihanA || s.opsiA || '',
-        b: s.PilihanB || s.opsiB || '',
-        c: s.PilihanC || s.opsiC || '',
-        d: s.PilihanD || s.opsiD || '',
-        e: s.PilihanE || s.opsiE || ''
-      };
-      if (parsedOpts.length > 0 && typeof parsedOpts[0] === 'string') {
-        opsiObj = {
-          a: parsedOpts[0] || '',
-          b: parsedOpts[1] || '',
-          c: parsedOpts[2] || '',
-          d: parsedOpts[3] || '',
-          e: parsedOpts[4] || ''
+        return {
+          ...s,
+          id: qNum,
+          NomorSoal: qNum,
+          SOAL_ID: qId,
+          DetailSoalID: qId,
+          MAPEL_ID: s.MAPEL_ID || s.mapelId || id,
+          TIPE: qTipe,
+          tipe: qTipe,
+          TipeSoal: qTipe,
+          PERTANYAAN: qContent,
+          Pertanyaan: qContent,
+          pertanyaan: qContent,
+          GAMBAR_URL: qImg,
+          gambar: qImg || undefined,
+          LinkGambar: qImg || undefined,
+          Options: parsedOpts,
+          options: parsedOpts,
+          OptionsJSON: JSON.stringify(parsedOpts),
+          opsi: opsiObj,
+          PilihanA: opsiObj.a,
+          PilihanB: opsiObj.b,
+          PilihanC: opsiObj.c,
+          PilihanD: opsiObj.d,
+          PilihanE: opsiObj.e,
+          CorrectAnswer: finalKunci || '',
+          kunci: keyStr,
+          KunciJawaban: keyStr,
+          BOBOT: qBobot,
+          bobot: qBobot,
+          Bobot: qBobot,
+          IsRequired: qRequired,
+          isRequired: qRequired,
+          MAPEL: s.MAPEL || s.mapel || s.Mapel || mapel,
+          mapel: s.mapel || s.Mapel || mapel,
+          Mapel: s.mapel || s.Mapel || mapel,
+          MataPelajaran: s.MataPelajaran || s['Mata Pelajaran'] || s.mapel || s.Mapel || mapel,
+          'Mata Pelajaran': s.MataPelajaran || s['Mata Pelajaran'] || s.mapel || s.Mapel || mapel,
+          'tema Modul': s['tema Modul'] || s.temaModul || '',
+          temaModul: s['tema Modul'] || s.temaModul || '',
+          'sub Ke': s['sub Ke'] || s.subKe || String(qNum),
+          subKe: s['sub Ke'] || s.subKe || String(qNum),
+          'kode Sub Tugas': s['kode Sub Tugas'] || s.kodeSubTugas || '',
+          kodeSubTugas: s['kode Sub Tugas'] || s.kodeSubTugas || '',
+          'topik Sub Tugas': s['topik Sub Tugas'] || s.topikSubTugas || '',
+          topikSubTugas: s['topik Sub Tugas'] || s.topikSubTugas || '',
+          KELAS: s.KELAS || s.kelas || s.Kelas || kelas,
+          kelas: s.kelas || s.Kelas || kelas,
+          Kelas: s.kelas || s.Kelas || kelas,
+          jenjang: s.jenjang || s.Jenjang || (Number(kelas) <= 6 ? 'Paket A' : Number(kelas) <= 9 ? 'Paket B' : 'Paket C'),
+          Jenjang: s.jenjang || s.Jenjang || (Number(kelas) <= 6 ? 'Paket A' : Number(kelas) <= 9 ? 'Paket B' : 'Paket C')
         };
-      }
-
-      const qId = s.SOAL_ID || s.DetailSoalID || s.id || `SOAL-${id}-${sIdx + 1}`;
-      const qContent = stripQuestionTopicPrefix(s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || s.content || '');
-      const qImg = s.GAMBAR_URL || s.GambarURL || s.LinkGambar || s.gambar || s.gambarUrl || s.imageUrl || '';
-      const qBobot = Number(s.BOBOT !== undefined ? s.BOBOT : (s.Bobot !== undefined ? s.Bobot : (s.bobot || 5)));
-      const qRequired = s.IsRequired !== undefined ? (String(s.IsRequired).toUpperCase() === 'TRUE' || s.IsRequired === true) : true;
-
-      return {
-        ...s,
-        id: s.id || s.NomorSoal || sIdx + 1,
-        SOAL_ID: qId,
-        DetailSoalID: qId,
-        MAPEL_ID: s.MAPEL_ID || s.mapelId || id,
-        TIPE: qTipe,
-        tipe: qTipe,
-        TipeSoal: qTipe,
-        PERTANYAAN: qContent,
-        pertanyaan: qContent,
-        GAMBAR_URL: qImg,
-        gambar: qImg || undefined,
-        LinkGambar: qImg || undefined,
-        Options: parsedOpts,
-        options: parsedOpts,
-        opsi: opsiObj,
-        CorrectAnswer: finalKunci,
-        kunci: typeof finalKunci === 'string' ? finalKunci : JSON.stringify(finalKunci),
-        KunciJawaban: typeof finalKunci === 'string' ? finalKunci : JSON.stringify(finalKunci),
-        BOBOT: qBobot,
-        bobot: qBobot,
-        Bobot: qBobot,
-        IsRequired: qRequired,
-        isRequired: qRequired,
-        MAPEL: s.MAPEL || s.mapel || s.Mapel || mapel,
-        mapel: s.mapel || s.Mapel || mapel,
-        Mapel: s.mapel || s.Mapel || mapel,
-        MataPelajaran: s.MataPelajaran || s['Mata Pelajaran'] || s.mapel || s.Mapel || mapel,
-        'Mata Pelajaran': s.MataPelajaran || s['Mata Pelajaran'] || s.mapel || s.Mapel || mapel,
-        'tema Modul': s['tema Modul'] || s.temaModul || '',
-        temaModul: s['tema Modul'] || s.temaModul || '',
-        'sub Ke': s['sub Ke'] || s.subKe || '1',
-        subKe: s['sub Ke'] || s.subKe || '1',
-        'kode Sub Tugas': s['kode Sub Tugas'] || s.kodeSubTugas || '',
-        kodeSubTugas: s['kode Sub Tugas'] || s.kodeSubTugas || '',
-        'topik Sub Tugas': s['topik Sub Tugas'] || s.topikSubTugas || '',
-        topikSubTugas: s['topik Sub Tugas'] || s.topikSubTugas || '',
-        KELAS: s.KELAS || s.kelas || s.Kelas || kelas,
-        kelas: s.kelas || s.Kelas || kelas,
-        Kelas: s.kelas || s.Kelas || kelas,
-        jenjang: s.jenjang || s.Jenjang || (Number(kelas) <= 6 ? 'Paket A' : Number(kelas) <= 9 ? 'Paket B' : 'Paket C'),
-        Jenjang: s.jenjang || s.Jenjang || (Number(kelas) <= 6 ? 'Paket A' : Number(kelas) <= 9 ? 'Paket B' : 'Paket C')
-      };
-    });
+      });
 
     const jumlahSoal = Array.isArray(b.soalList) ? soalList.length : (soalList.length || Number(b.jumlahSoal || b.JumlahSoal || 0));
     const tipeSoal = b.tipeSoal || b.TipeSoal || (jumlahSoal > 0 ? `${jumlahSoal} Pilihan Ganda` : 'Belum Ada Soal');
@@ -632,10 +630,13 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
       return () => { isMounted = false; };
     }
 
-    Promise.all([
-      pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true }),
-      pullSpecificSheetFromGas('SOAL', undefined, { force: true })
-    ]).then(([resBank, resSoal]) => {
+    pullSpecificSheetsBatch(['BANK_SOAL', 'SOAL'], { force: false }).then((batchRes) => {
+      const resBank = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.BANK_SOAL)
+        ? { success: true, data: batchRes.data.BANK_SOAL }
+        : { success: false, data: [] };
+      const resSoal = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.SOAL)
+        ? { success: true, data: batchRes.data.SOAL }
+        : { success: false, data: [] };
       if (!isMounted) return;
       if (
         autoSyncEngine.isTableRecentlyEdited('BANK_SOAL', 25000) ||
@@ -807,15 +808,23 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
     normalized.forEach((pkg) => {
       if (Array.isArray(pkg.soalList)) {
         pkg.soalList.forEach((q, qIdx) => {
-          const nomor = Number(q.id || qIdx + 1);
-          const detailId = `SOAL-${pkg.id}-${nomor}`;
+          const qText = extractQuestionText(q);
+          if (!qText) return;
+          const nomor = resolvePositiveQuestionNumber(q, qIdx);
+          const rawDetail = String((q as any).DetailSoalID || (q as any).SOAL_ID || '').trim();
+          const detailId = rawDetail && !/-nan$/i.test(rawDetail) && rawDetail.startsWith('SOAL-') ? rawDetail : `SOAL-${pkg.id}-${nomor}`;
           const mapelName = pkg.mapel || (q as any).mapel || 'Mata Pelajaran';
           const kelasName = String(pkg.kelas || (q as any).kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
           const jenjangName = (pkg as any).jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
+          const { parsedOptions, opsiObj } = extractQuestionOptions(q);
+          const rawKey = extractQuestionKey(q);
+          const keyStr = serializeQuestionKey(rawKey);
+          const qTipe = extractQuestionType(q);
 
           individualQuestions.push({
             id: detailId,
             DetailSoalID: detailId,
+            SOAL_ID: detailId,
             ujianId: pkg.id,
             UjianID: pkg.id,
             bankSoalId: pkg.id,
@@ -831,28 +840,35 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
             nomor: nomor,
             Nomor: nomor,
             NomorSoal: nomor,
-            pertanyaan: q.pertanyaan,
-            Pertanyaan: q.pertanyaan,
-            soal: q.pertanyaan,
-            Soal: q.pertanyaan,
-            tipe: q.tipe || 'Pilihan Ganda',
-            TipeSoal: q.tipe || 'Pilihan Ganda',
-            opsiA: q.opsi?.a || (q as any).opsiA || (q as any).PilihanA || '',
-            PilihanA: q.opsi?.a || (q as any).opsiA || (q as any).PilihanA || '',
-            opsiB: q.opsi?.b || (q as any).opsiB || (q as any).PilihanB || '',
-            PilihanB: q.opsi?.b || (q as any).opsiB || (q as any).PilihanB || '',
-            opsiC: q.opsi?.c || (q as any).opsiC || (q as any).PilihanC || '',
-            PilihanC: q.opsi?.c || (q as any).opsiC || (q as any).PilihanC || '',
-            opsiD: q.opsi?.d || (q as any).opsiD || (q as any).PilihanD || '',
-            PilihanD: q.opsi?.d || (q as any).opsiD || (q as any).PilihanD || '',
-            opsiE: q.opsi?.e || (q as any).opsiE || (q as any).PilihanE || '',
-            PilihanE: q.opsi?.e || (q as any).opsiE || (q as any).PilihanE || '',
-            kunci: String(q.kunci || (q as any).KunciJawaban || 'a').toLowerCase(),
-            KunciJawaban: String(q.kunci || (q as any).KunciJawaban || 'a').toLowerCase(),
-            bobot: q.bobot || 5,
-            Bobot: q.bobot || 5,
-            pembahasan: q.pembahasan || (q as any).pembahasanRasional || '',
-            PembahasanRasional: q.pembahasan || (q as any).pembahasanRasional || '',
+            pertanyaan: qText,
+            Pertanyaan: qText,
+            PERTANYAAN: qText,
+            soal: qText,
+            Soal: qText,
+            tipe: qTipe,
+            TipeSoal: qTipe,
+            TIPE: qTipe,
+            Options: parsedOptions,
+            OptionsJSON: JSON.stringify(parsedOptions),
+            opsi: opsiObj,
+            opsiA: opsiObj.a,
+            PilihanA: opsiObj.a,
+            opsiB: opsiObj.b,
+            PilihanB: opsiObj.b,
+            opsiC: opsiObj.c,
+            PilihanC: opsiObj.c,
+            opsiD: opsiObj.d,
+            PilihanD: opsiObj.d,
+            opsiE: opsiObj.e,
+            PilihanE: opsiObj.e,
+            kunci: keyStr,
+            KunciJawaban: keyStr,
+            CorrectAnswer: rawKey || '',
+            bobot: q.bobot || (q as any).Bobot || 5,
+            Bobot: q.bobot || (q as any).Bobot || 5,
+            pembahasan: q.pembahasan || (q as any).PembahasanRasional || (q as any).pembahasanRasional || '',
+            PembahasanRasional: q.pembahasan || (q as any).PembahasanRasional || (q as any).pembahasanRasional || '',
+            ContohJawaban: (q as any).ContohJawaban || (q as any).contohJawabanIdeal || '',
             createdAt: pkg.updatedAt || new Date().toISOString()
           });
         });
@@ -1089,11 +1105,14 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
         localStorage.removeItem('bank_soal_purged_user_request_8_160');
       } catch {}
 
-      // 1. Ambil data segar dari sheet BANK_SOAL dan sheet SOAL
-      const [resBank, resSoal] = await Promise.all([
-        pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true }),
-        pullSpecificSheetFromGas('SOAL', undefined, { force: true })
-      ]);
+      // 1. Ambil data segar dari sheet BANK_SOAL dan sheet SOAL dalam 1 batch
+      const batchRes = await pullSpecificSheetsBatch(['BANK_SOAL', 'SOAL'], { force: true });
+      const resBank = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.BANK_SOAL)
+        ? { success: true, data: batchRes.data.BANK_SOAL }
+        : await pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true });
+      const resSoal = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.SOAL)
+        ? { success: true, data: batchRes.data.SOAL }
+        : await pullSpecificSheetFromGas('SOAL', undefined, { force: true });
 
       const deletedBankIds = getDeletedBankSoalIdSet();
       const deletedSoalIds = getDeletedSoalIdSet();
@@ -1131,25 +1150,36 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
       const questionsByBankId = new Map<string, any[]>();
       rawSoalList.forEach((s: any) => {
         const bId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || s.MAPEL_ID || '').trim();
-        if (bId) {
+        const qText = stripQuestionTopicPrefix(extractQuestionText(s));
+        if (bId && qText) {
           if (!questionsByBankId.has(bId)) questionsByBankId.set(bId, []);
+          const { parsedOptions, opsiObj } = extractQuestionOptions(s);
+          const rawKey = extractQuestionKey(s);
+          const keyStr = serializeQuestionKey(rawKey);
+          const qNum = resolvePositiveQuestionNumber(s, questionsByBankId.get(bId)!.length);
+          const tipeVal = extractQuestionType(s);
           questionsByBankId.get(bId)!.push({
             ...s,
-            id: Number(s.NomorSoal || s.nomor || questionsByBankId.get(bId)!.length + 1),
-            pertanyaan: stripQuestionTopicPrefix(s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || '-'),
-            PERTANYAAN: stripQuestionTopicPrefix(s.PERTANYAAN || s.Pertanyaan || s.pertanyaan || s.soal || '-'),
-            tipe: s.TIPE || s.TipeSoal || s.tipe || 'Pilihan Ganda',
-            TIPE: s.TIPE || s.TipeSoal || s.tipe || 'PG',
-            Options: s.Options,
-            opsi: {
-              a: s.PilihanA || s.opsiA || s.opsi?.a || s.a || '',
-              b: s.PilihanB || s.opsiB || s.opsi?.b || s.b || '',
-              c: s.PilihanC || s.opsiC || s.opsi?.c || s.c || '',
-              d: s.PilihanD || s.opsiD || s.opsi?.d || s.d || '',
-              e: s.PilihanE || s.opsiE || s.opsi?.e || s.e || ''
-            },
-            CorrectAnswer: s.CorrectAnswer !== undefined ? s.CorrectAnswer : (s.KunciJawaban || s.kunci || 'a'),
-            kunci: String(s.CorrectAnswer || s.KunciJawaban || s.kunci || s.Kunci || 'a'),
+            id: qNum,
+            NomorSoal: qNum,
+            pertanyaan: qText,
+            Pertanyaan: qText,
+            PERTANYAAN: qText,
+            tipe: tipeVal,
+            TIPE: tipeVal,
+            TipeSoal: tipeVal,
+            Options: parsedOptions,
+            options: parsedOptions,
+            OptionsJSON: JSON.stringify(parsedOptions),
+            opsi: opsiObj,
+            PilihanA: opsiObj.a,
+            PilihanB: opsiObj.b,
+            PilihanC: opsiObj.c,
+            PilihanD: opsiObj.d,
+            PilihanE: opsiObj.e,
+            CorrectAnswer: rawKey || '',
+            KunciJawaban: keyStr,
+            kunci: keyStr,
             bobot: Number(s.BOBOT || s.Bobot || s.bobot || 5),
             pembahasan: s.PembahasanRasional || s.Pembahasan || s.pembahasan || ''
           });
@@ -1172,11 +1202,8 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
               soalList = [];
             }
           }
-          if (soalList.length === 0 && questionsByBankId.has(id)) {
-            soalList = questionsByBankId.get(id) || [];
-          }
-
-          soalList = (soalList || []).filter(s => !isDummyQuestion(s));
+          const sheetRows = questionsByBankId.get(id) || [];
+          soalList = mergeBankAndSheetQuestions(soalList, sheetRows, id).filter(s => !isDummyQuestion(s));
 
           return {
             ...b,
@@ -1270,12 +1297,15 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
       showToast('⏳ Arah 1: Menyelaraskan seluruh paket lokal ke Sheet BANK_SOAL & SOAL...');
       await saveAllBankPackagesDirect(bankSoalList, { forceTruncate: true });
 
-      // 2. ARAH 2: Tarik seluruh data terbaru dari Google Spreadsheet ke aplikasi
+      // 2. ARAH 2: Tarik seluruh data terbaru dari Google Spreadsheet ke aplikasi dalam 1 batch
       showToast('⏳ Arah 2: Mengambil pembaruan terkini dari Sheet BANK_SOAL & SOAL...');
-      const [resBank, resSoal] = await Promise.all([
-        pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true }),
-        pullSpecificSheetFromGas('SOAL', undefined, { force: true })
-      ]);
+      const batchRes = await pullSpecificSheetsBatch(['BANK_SOAL', 'SOAL'], { force: true });
+      const resBank = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.BANK_SOAL)
+        ? { success: true, data: batchRes.data.BANK_SOAL }
+        : await pullSpecificSheetFromGas('BANK_SOAL', undefined, { force: true });
+      const resSoal = batchRes?.success && batchRes.data && Array.isArray(batchRes.data.SOAL)
+        ? { success: true, data: batchRes.data.SOAL }
+        : await pullSpecificSheetFromGas('SOAL', undefined, { force: true });
 
       const deletedBankIds = getDeletedBankSoalIdSet();
       const deletedSoalIds = getDeletedSoalIdSet();
@@ -1290,21 +1320,31 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
       const questionsByBankId = new Map<string, any[]>();
       rawSoalList.forEach((s: any) => {
         const bId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || '').trim();
-        if (bId) {
+        const qText = extractQuestionText(s);
+        if (bId && qText) {
           if (!questionsByBankId.has(bId)) questionsByBankId.set(bId, []);
+          const { parsedOptions, opsiObj } = extractQuestionOptions(s);
+          const rawKey = extractQuestionKey(s);
+          const keyStr = serializeQuestionKey(rawKey);
+          const qNum = resolvePositiveQuestionNumber(s, questionsByBankId.get(bId)!.length);
+          const tipeVal = extractQuestionType(s);
           questionsByBankId.get(bId)!.push({
-            id: Number(s.NomorSoal || s.nomor || questionsByBankId.get(bId)!.length + 1),
-            pertanyaan: s.Pertanyaan || s.pertanyaan || s.soal || '-',
-            tipe: s.TipeSoal || s.tipe || 'Pilihan Ganda',
-            opsi: {
-              a: s.PilihanA || s.opsiA || s.opsi?.a || s.a || '',
-              b: s.PilihanB || s.opsiB || s.opsi?.b || s.b || '',
-              c: s.PilihanC || s.opsiC || s.opsi?.c || s.c || '',
-              d: s.PilihanD || s.opsiD || s.opsi?.d || s.d || '',
-              e: s.PilihanE || s.opsiE || s.opsi?.e || s.e || ''
-            },
-            kunci: String(s.KunciJawaban || s.kunci || s.Kunci || 'a').toLowerCase(),
-            bobot: Number(s.Bobot || s.bobot || 5),
+            ...s,
+            id: qNum,
+            NomorSoal: qNum,
+            pertanyaan: qText,
+            Pertanyaan: qText,
+            PERTANYAAN: qText,
+            tipe: tipeVal,
+            TipeSoal: tipeVal,
+            TIPE: tipeVal,
+            Options: parsedOptions,
+            OptionsJSON: JSON.stringify(parsedOptions),
+            opsi: opsiObj,
+            CorrectAnswer: rawKey || '',
+            KunciJawaban: keyStr,
+            kunci: keyStr,
+            bobot: Number(s.Bobot || s.BOBOT || s.bobot || 5),
             pembahasan: s.PembahasanRasional || s.Pembahasan || s.pembahasan || ''
           });
         }
@@ -1324,10 +1364,8 @@ export default function BankSoalTab({ onNavigateTab, initialFilterPackageId }: B
               soalList = [];
             }
           }
-          if (soalList.length === 0 && questionsByBankId.has(id)) {
-            soalList = questionsByBankId.get(id) || [];
-          }
-          soalList = (soalList || []).filter(s => !isDummyQuestion(s));
+          const sheetRows = questionsByBankId.get(id) || [];
+          soalList = mergeBankAndSheetQuestions(soalList, sheetRows, id).filter(s => !isDummyQuestion(s));
 
           return {
             id,
@@ -3426,6 +3464,11 @@ Kunci: B</pre>
                             {q.SOAL_ID}
                           </span>
                         )}
+                        {!serializeQuestionKey(qKey) && (
+                          <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 font-bold text-[10px] rounded">
+                            Belum ada kunci
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] font-mono px-2 py-0.5 bg-indigo-50 border border-indigo-100 rounded text-indigo-700 font-bold">
@@ -3506,33 +3549,66 @@ Kunci: B</pre>
                     )}
 
                     {/* RENDER TIPE 3: BENAR / SALAH (BS) */}
-                    {(qType === 'BS' || qType === 'BENAR/SALAH') && (
-                      <div className="space-y-1.5 pt-1">
-                        <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider block">Tabel Pernyataan Benar / Salah:</span>
-                        <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 text-xs">
-                          {((Array.isArray(q.options) ? q.options : [])).map((stmt: any, sIdx: number) => {
-                            let keyObj: any = {};
-                            if (typeof q.CorrectAnswer === 'object' && q.CorrectAnswer !== null) keyObj = q.CorrectAnswer;
-                            else if (typeof q.CorrectAnswer === 'string') {
-                              try { keyObj = JSON.parse(q.CorrectAnswer); } catch {}
-                            }
-                            const expectedVal = String(keyObj[sIdx] || keyObj[String(sIdx)] || 'Benar');
-                            return (
-                              <div key={sIdx} className="p-2.5 flex items-center justify-between gap-3 bg-slate-50/50">
-                                <span className="text-slate-800">{stmt}</span>
-                                <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold ${
-                                  expectedVal.toLowerCase() === 'benar' || expectedVal.toLowerCase() === 'sesuai'
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                    : 'bg-rose-100 text-rose-800 border border-rose-300'
-                                }`}>
-                                  Kunci: {expectedVal}
-                                </span>
-                              </div>
-                            );
-                          })}
+                    {(qType === 'BS' || qType === 'BENAR/SALAH' || qType === 'BENAR SALAH') && (() => {
+                      const optsArr = Array.isArray(q.options) && q.options.length > 0 ? q.options : ['Benar', 'Salah'];
+                      const isBinaryChoices = optsArr.length === 2 &&
+                        optsArr.every((o: any) => ['benar', 'salah', 'sesuai', 'tidak sesuai', 'true', 'false'].includes(String(o || '').trim().toLowerCase()));
+                      let keyObj: any = {};
+                      if (typeof qKey === 'object' && qKey !== null) keyObj = qKey;
+                      else if (typeof qKey === 'string' && qKey.trim().startsWith('{')) {
+                        try { keyObj = JSON.parse(qKey); } catch {}
+                      }
+                      const singleKey = typeof qKey === 'string' && !qKey.trim().startsWith('{') ? qKey.trim() : '';
+
+                      if (isBinaryChoices && (singleKey || Object.keys(keyObj).length === 0)) {
+                        return (
+                          <div className="space-y-1.5 pt-1">
+                            <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider block">Pilihan Benar / Salah:</span>
+                            <div className="grid grid-cols-2 gap-2">
+                              {optsArr.map((optLabel: any, bIdx: number) => {
+                                const isMatched = singleKey !== '' && singleKey.toLowerCase() === String(optLabel).trim().toLowerCase();
+                                return (
+                                  <div
+                                    key={bIdx}
+                                    className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs ${
+                                      isMatched ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50/70 border-slate-200 text-slate-700'
+                                    }`}
+                                  >
+                                    <span>{String(optLabel)}</span>
+                                    {isMatched && <Check size={14} className="text-emerald-600 font-bold shrink-0" />}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-1.5 pt-1">
+                          <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider block">Tabel Pernyataan Benar / Salah:</span>
+                          <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 text-xs">
+                            {optsArr.map((stmt: any, sIdx: number) => {
+                              const expectedVal = String(keyObj[sIdx] || keyObj[String(sIdx)] || singleKey || '');
+                              return (
+                                <div key={sIdx} className="p-2.5 flex items-center justify-between gap-3 bg-slate-50/50">
+                                  <span className="text-slate-800">{stmt}</span>
+                                  <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold ${
+                                    !expectedVal
+                                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                      : expectedVal.toLowerCase() === 'benar' || expectedVal.toLowerCase() === 'sesuai'
+                                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                      : 'bg-rose-100 text-rose-800 border border-rose-300'
+                                  }`}>
+                                    {expectedVal ? `Kunci: ${expectedVal}` : 'Belum ada kunci'}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* RENDER TIPE 4: JODOH (Menjodohkan) */}
                     {(qType === 'JODOH' || qType === 'MENJODOHKAN') && (
@@ -3541,10 +3617,10 @@ Kunci: B</pre>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                           {(Array.isArray(q.options) ? q.options : []).map((pair: any, pIdx: number) => (
                             <div key={pIdx} className="p-2.5 rounded-xl bg-purple-50/50 border border-purple-200 flex items-center justify-between gap-2">
-                              <span className="font-bold text-purple-950">{pair.left || `Premis ${pIdx + 1}`}</span>
+                              <span className="font-bold text-purple-950">{pair.left || pair.q || pair.premis || `Premis ${pIdx + 1}`}</span>
                               <span className="text-purple-400">➔</span>
                               <span className="bg-white px-2 py-1 rounded-lg font-semibold text-purple-800 border border-purple-100 shadow-2xs">
-                                {pair.right || `Jawaban ${pIdx + 1}`}
+                                {pair.right || pair.a || pair.pasangan || `Jawaban ${pIdx + 1}`}
                               </span>
                             </div>
                           ))}
@@ -3559,7 +3635,7 @@ Kunci: B</pre>
                           {(qType === 'ISIAN' || qType === 'ISIAN_SINGKAT' || qType === 'ISIAN SINGKAT') ? 'Kunci Jawaban & Pedoman Isian:' : 'Kunci Pedoman / Contoh Jawaban Esai:'}
                         </span>
                         <p className="text-amber-950 font-medium whitespace-pre-wrap leading-relaxed">
-                          {String(q.CorrectAnswer || q.kunci || 'Guru mengoreksi secara manual berdasarkan rubrik penilaian.')}
+                          {serializeQuestionKey(qKey) || 'Belum ada kunci / rubrik (koreksi manual guru).'}
                         </p>
                       </div>
                     )}

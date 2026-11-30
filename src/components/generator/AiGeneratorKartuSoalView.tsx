@@ -58,6 +58,14 @@ import {
 import { type SoalPilihanGanda } from '../../data/soalGenerator';
 import { PenugasanSoalItem, SilabusBatchProgressItem } from '../../types/penugasanSoal';
 import { getMasterTahunAjaranDropdown, getMasterSemesterDropdown } from '../../utils/masterDropdowns';
+import {
+  extractQuestionKey,
+  extractQuestionOptions,
+  extractQuestionText,
+  mergeBankAndSheetQuestions,
+  resolvePositiveQuestionNumber,
+  serializeQuestionKey
+} from '../../utils/cbtQuestionUtils';
 import { generateQuestionsFromMateriText, shuffleOptionsAndSetKey } from '../../utils/pdfQuestionGenerator';
 
 export interface UnifiedGeneratorProps {
@@ -1259,9 +1267,8 @@ export default function AiGeneratorKartuSoalView({
               parsedSoal = JSON.parse(b.SoalJSON);
             } catch {}
           }
-          if (parsedSoal.length === 0 && soalRows.length > 0 && bId) {
-            parsedSoal = soalRows.filter((s: any) => String(s.BankSoalID || s.UjianID || s.MAPEL_ID || '').trim() === bId);
-          }
+          const matchingSheetSoal = soalRows.filter((s: any) => String(s.BankSoalID || s.UjianID || s.MAPEL_ID || '').trim() === bId);
+          parsedSoal = mergeBankAndSheetQuestions(parsedSoal, matchingSheetSoal, bId);
           return {
             ...b,
             id: bId,
@@ -1291,27 +1298,30 @@ export default function AiGeneratorKartuSoalView({
   ) => {
     if (!pkg) return;
     const bId = String(pkg.BankSoalID || pkg.id || '').trim();
-    let rawSoal: any[] = Array.isArray(pkg.soalList) ? pkg.soalList : [];
-    if (rawSoal.length === 0 && typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.trim().startsWith('[')) {
+    let jsonSoal: any[] = Array.isArray(pkg.soalList) ? pkg.soalList : [];
+    if (jsonSoal.length === 0 && typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.trim().startsWith('[')) {
       try {
         const parsed = JSON.parse(pkg.SoalJSON);
-        if (Array.isArray(parsed)) rawSoal = parsed;
+        if (Array.isArray(parsed)) jsonSoal = parsed;
       } catch {}
     }
-    if (rawSoal.length === 0 && bId) {
+    let sheetPool: any[] = [];
+    if (bId) {
       const localSoalA = db.get<any>('soal') || [];
       const localSoalB = db.get<any>('cbt_exam_questions') || [];
       const pool = [...(Array.isArray(localSoalA) ? localSoalA : []), ...(Array.isArray(localSoalB) ? localSoalB : [])];
-      rawSoal = pool.filter((s: any) => String(s?.BankSoalID || s?.UjianID || s?.MAPEL_ID || '').trim() === bId);
+      sheetPool = pool.filter((s: any) => String(s?.BankSoalID || s?.UjianID || s?.MAPEL_ID || '').trim() === bId);
     }
-    if (rawSoal.length === 0 && bId) {
+    if (bId && (sheetPool.length === 0 || jsonSoal.length < Number(pkg.JumlahSoal || pkg.jumlahSoal || 0))) {
       try {
         const r = await fetch('/api/sheet-data/SOAL');
         const j = await r.json();
         const rows = Array.isArray(j?.data) ? j.data : [];
-        rawSoal = rows.filter((s: any) => String(s?.BankSoalID || s?.UjianID || s?.MAPEL_ID || '').trim() === bId);
+        const remoteMatches = rows.filter((s: any) => String(s?.BankSoalID || s?.UjianID || s?.MAPEL_ID || '').trim() === bId);
+        if (remoteMatches.length > 0) sheetPool = remoteMatches;
       } catch {}
     }
+    const rawSoal: any[] = mergeBankAndSheetQuestions(jsonSoal, sheetPool, bId);
 
     if (rawSoal.length === 0) {
       if (!options?.silent) {
@@ -2074,42 +2084,45 @@ export default function AiGeneratorKartuSoalView({
     const existingExamSoal = (db.get<any>('cbt_exam_questions') || db.get<any>('SOAL') || []).filter(
       (q: any) => q && q.BankSoalID !== finalPkgId && q.bankSoalId !== finalPkgId
     );
-    const mappedSoal = cleanedSoalItems.map((q, qIdx) => {
-      const qNum = Number((q as any).id || (q as any).NomorSoal || q.subKe || qIdx + 1);
-      const qDetailId = (q as any).DetailSoalID || q.SOAL_ID || `SOAL-${finalPkgId}-${qNum}`;
-      let optsArr: any[] = [];
-      try {
-        optsArr = Array.isArray(q.Options) ? q.Options : JSON.parse(String(q.Options || '[]'));
-      } catch {
-        optsArr = [];
-      }
-      return {
-        ...q,
-        id: qNum,
-        DetailSoalID: qDetailId,
-        SOAL_ID: q.SOAL_ID || qDetailId,
-        BankSoalID: finalPkgId,
-        bankSoalId: finalPkgId,
-        UjianID: finalPkgId,
-        NomorSoal: qNum,
-        Pertanyaan: q.PERTANYAAN,
-        pertanyaan: q.PERTANYAAN,
-        TipeSoal: q.TIPE || 'PG',
-        tipe: q.TIPE || 'PG',
-        PilihanA: typeof optsArr[0] === 'string' ? optsArr[0] : '',
-        PilihanB: typeof optsArr[1] === 'string' ? optsArr[1] : '',
-        PilihanC: typeof optsArr[2] === 'string' ? optsArr[2] : '',
-        PilihanD: typeof optsArr[3] === 'string' ? optsArr[3] : '',
-        PilihanE: typeof optsArr[4] === 'string' ? optsArr[4] : '',
-        KunciJawaban: typeof q.CorrectAnswer === 'string' ? q.CorrectAnswer : JSON.stringify(q.CorrectAnswer || ''),
-        Bobot: Number(q.BOBOT || 5),
-        MataPelajaran: q.MAPEL || resolvedMapel,
-        Kelas: q.KELAS || resolvedKelas,
-        Jenjang: resolvedJenjang,
-        versiSoal: nextVersion,
-        GAMBAR_URL: q.GAMBAR_URL || ''
-      };
-    });
+    const mappedSoal = cleanedSoalItems
+      .filter((q) => Boolean(extractQuestionText(q)))
+      .map((q, qIdx) => {
+        const qNum = resolvePositiveQuestionNumber(q, qIdx);
+        const rawDetail = String((q as any).DetailSoalID || q.SOAL_ID || '').trim();
+        const qDetailId = rawDetail && !/-nan$/i.test(rawDetail) && rawDetail.startsWith('SOAL-') ? rawDetail : `SOAL-${finalPkgId}-${qNum}`;
+        const { parsedOptions, opsiObj } = extractQuestionOptions(q);
+        const keyStr = serializeQuestionKey(extractQuestionKey(q));
+        const qText = extractQuestionText(q);
+        return {
+          ...q,
+          id: qNum,
+          DetailSoalID: qDetailId,
+          SOAL_ID: qDetailId,
+          BankSoalID: finalPkgId,
+          bankSoalId: finalPkgId,
+          UjianID: finalPkgId,
+          NomorSoal: qNum,
+          Pertanyaan: qText,
+          pertanyaan: qText,
+          PERTANYAAN: qText,
+          TipeSoal: q.TIPE || (q as any).TipeSoal || 'PG',
+          tipe: q.TIPE || (q as any).TipeSoal || 'PG',
+          PilihanA: opsiObj.a,
+          PilihanB: opsiObj.b,
+          PilihanC: opsiObj.c,
+          PilihanD: opsiObj.d,
+          PilihanE: opsiObj.e,
+          OptionsJSON: JSON.stringify(parsedOptions),
+          KunciJawaban: keyStr,
+          kunci: keyStr,
+          Bobot: Number(q.BOBOT || 5),
+          MataPelajaran: q.MAPEL || resolvedMapel,
+          Kelas: q.KELAS || resolvedKelas,
+          Jenjang: resolvedJenjang,
+          versiSoal: nextVersion,
+          GAMBAR_URL: q.GAMBAR_URL || ''
+        };
+      });
     const nextExamSoal = [...mappedSoal, ...existingExamSoal];
     db.set('cbt_exam_questions', nextExamSoal);
     db.set('soal', nextExamSoal);

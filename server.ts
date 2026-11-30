@@ -11,6 +11,17 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { Pool } from "pg";
 import type { SheetGateway } from "./src/lib/tabunganPaymentEngine";
 import { canonicalizeSheetRow, canonicalizeSheetRows, getCanonicalSheetHeaders } from "./src/lib/sheetCanonicalizer";
+import {
+  extractQuestionKey,
+  extractQuestionOptions,
+  extractQuestionText,
+  extractQuestionType,
+  mergeBankAndSheetQuestions,
+  normalizeCanonicalQuestionType,
+  pickNonEmptyString,
+  resolvePositiveQuestionNumber,
+  serializeQuestionKey
+} from "./src/utils/cbtQuestionUtils";
 
 // Global process error handlers to ensure the dev server never unexpectedly terminates
 process.on("uncaughtException", (err) => {
@@ -1346,8 +1357,23 @@ async function mirrorRecordsToSupabase(
   }
 }
 
+const supabaseSheetSnapshotMap = new Map<string, {
+  canonical: string;
+  rows: any[];
+  maxUpdatedAt: string;
+  rowCount: number;
+}>();
+
+function resolveMetaSignature(maxUpd: any, cnt: any): { maxUpdatedAt: string; rowCount: number } {
+  return {
+    maxUpdatedAt: maxUpd ? String(maxUpd) : "",
+    rowCount: Number(cnt || 0)
+  };
+}
+
 async function readSheetFromSupabase(
-  sheetName: string
+  sheetName: string,
+  options?: { bypassSnapshotDiff?: boolean }
 ): Promise<{ rows: any[]; emptyMarked: boolean; via: "pg" | "rest" } | null> {
   try {
     const ready = await ensureSupabaseMirrorReady();
@@ -1357,24 +1383,57 @@ async function readSheetFromSupabase(
     const safeSchema = sanitizeSafeSchemaName(config.schemaName);
     const lookupVariants = resolveSheetLookupVariants(sheetName);
     const upperSheet = String(sheetName || "").trim().toUpperCase();
+    const canonicalSheet = resolveCanonicalSheetName(sheetName);
     const emptyRecId = `EMPTY:${upperSheet}`;
 
     const pgPool = getSupabasePgPool();
     if (pgPool) {
-      const qRes = await pgPool.query(
-        `SELECT payload FROM "${safeSchema}"."erp_sheet_records"
-         WHERE sheet_name = ANY($1::text[])
-         ORDER BY updated_at ASC`,
-        [lookupVariants]
-      );
+      const cachedSnap = !options?.bypassSnapshotDiff
+        ? (supabaseSheetSnapshotMap.get(upperSheet) || supabaseSheetSnapshotMap.get(canonicalSheet))
+        : undefined;
+      if (cachedSnap && cachedSnap.rows.length > 0) {
+        const metaCheck = await pgPool.query(
+          `SELECT MAX(updated_at)::text AS max_upd, COUNT(*)::int AS cnt
+           FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = ANY($1::text[])`,
+          [lookupVariants]
+        );
+        const sig = resolveMetaSignature(metaCheck.rows?.[0]?.max_upd, metaCheck.rows?.[0]?.cnt);
+        if (sig.rowCount > 0 && sig.maxUpdatedAt === cachedSnap.maxUpdatedAt && sig.rowCount === cachedSnap.rowCount) {
+          return { rows: cachedSnap.rows, emptyMarked: false, via: "pg" };
+        }
+      }
+
+      const [qRes, sigRes] = await Promise.all([
+        pgPool.query(
+          `SELECT payload FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = ANY($1::text[])
+           ORDER BY updated_at ASC`,
+          [lookupVariants]
+        ),
+        pgPool.query(
+          `SELECT MAX(updated_at)::text AS max_upd, COUNT(*)::int AS cnt
+           FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = ANY($1::text[])`,
+          [lookupVariants]
+        )
+      ]);
       const rows = (qRes.rows || [])
         .map((r: any) => r?.payload)
         .filter((p: any) => p && typeof p === "object");
       if (rows.length > 0) {
+        const sig = resolveMetaSignature(sigRes.rows?.[0]?.max_upd, sigRes.rows?.[0]?.cnt);
+        supabaseSheetSnapshotMap.set(upperSheet, {
+          canonical: canonicalSheet,
+          rows,
+          maxUpdatedAt: sig.maxUpdatedAt,
+          rowCount: sig.rowCount
+        });
         return { rows, emptyMarked: false, via: "pg" };
       }
+      supabaseSheetSnapshotMap.delete(upperSheet);
       const cachedEmptyAt = supabaseEmptySheetCache.get(upperSheet);
-      if (cachedEmptyAt && Date.now() - cachedEmptyAt < 60000) {
+      if (cachedEmptyAt && Date.now() - cachedEmptyAt < 300000) {
         return { rows: [], emptyMarked: true, via: "pg" };
       }
       const metaRes = await pgPool.query(
@@ -1562,15 +1621,15 @@ async function readAllSheetsFromSupabase(options?: { excludeSheets?: string[] })
     let totalRows = 0;
 
     const excludeSet = new Set(
-      (options?.excludeSheets || []).flatMap((s) => resolveSheetLookupVariants(s))
+      (options?.excludeSheets || []).flatMap((s) => resolveSheetLookupVariants(s)).map((s) => s.toUpperCase())
     );
-    const excludeArr = Array.from(excludeSet);
 
     const addRowToSheetMap = (rawSheetName: string, payload: any) => {
       if (rawSheetName === "__SHEET_META__") {
         const emptyName = String(payload?.canonicalSheet || payload?.sheetName || "").trim();
         if (emptyName && payload?.empty) {
           emptyMarkedSheets.add(emptyName.toUpperCase());
+          supabaseEmptySheetCache.set(emptyName.toUpperCase(), Date.now());
           if (!sheetMap[emptyName]) sheetMap[emptyName] = [];
           if (!sheetMap[emptyName.toUpperCase()]) sheetMap[emptyName.toUpperCase()] = [];
         }
@@ -1588,20 +1647,143 @@ async function readAllSheetsFromSupabase(options?: { excludeSheets?: string[] })
 
     const pgPool = getSupabasePgPool();
     if (pgPool) {
-      const qRes = excludeArr.length > 0
-        ? await pgPool.query(
+      if (supabaseSheetSnapshotMap.size > 0) {
+        const metaQ = await pgPool.query(
+          `SELECT sheet_name, MAX(updated_at)::text AS max_upd, COUNT(*)::int AS cnt
+           FROM "${safeSchema}"."erp_sheet_records"
+           GROUP BY sheet_name`
+        );
+        const liveMetaByUpper = new Map<string, { rawNames: string[]; maxUpd: string; cnt: number }>();
+        for (const r of metaQ.rows || []) {
+          const sn = String(r.sheet_name || "");
+          if (!sn || sn === "__SHEET_META__") continue;
+          const up = resolveCanonicalSheetName(sn).toUpperCase();
+          const prev = liveMetaByUpper.get(up);
+          const maxUpdStr = r.max_upd ? String(r.max_upd) : "";
+          const cntNum = Number(r.cnt || 0);
+          if (!prev) {
+            liveMetaByUpper.set(up, { rawNames: [sn], maxUpd: maxUpdStr, cnt: cntNum });
+          } else {
+            prev.rawNames.push(sn);
+            prev.cnt += cntNum;
+            if (maxUpdStr > prev.maxUpd) prev.maxUpd = maxUpdStr;
+          }
+        }
+
+        const changedUpperNames: string[] = [];
+        const changedRawNames: string[] = [];
+        for (const [up, liveMeta] of liveMetaByUpper.entries()) {
+          if (excludeSet.has(up)) continue;
+          const cachedSnap = supabaseSheetSnapshotMap.get(up);
+          if (
+            !cachedSnap ||
+            cachedSnap.rowCount !== liveMeta.cnt ||
+            cachedSnap.maxUpdatedAt !== liveMeta.maxUpd
+          ) {
+            changedUpperNames.push(up);
+            changedRawNames.push(...liveMeta.rawNames);
+          }
+        }
+
+        for (const existingKey of Array.from(supabaseSheetSnapshotMap.keys())) {
+          if (!liveMetaByUpper.has(existingKey)) {
+            supabaseSheetSnapshotMap.delete(existingKey);
+          }
+        }
+
+        if (changedRawNames.length > 0) {
+          const deltaRes = await pgPool.query(
             `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
-             WHERE NOT (sheet_name = ANY($1::text[]))`,
-            [excludeArr]
-          )
-        : await pgPool.query(
-            `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"`
+             WHERE sheet_name = ANY($1::text[])
+             ORDER BY updated_at ASC`,
+            [Array.from(new Set(changedRawNames))]
           );
+          const groupedDelta = new Map<string, any[]>();
+          for (const up of changedUpperNames) groupedDelta.set(up, []);
+          for (const row of deltaRes.rows || []) {
+            if (row?.sheet_name && row?.payload) {
+              const up = resolveCanonicalSheetName(String(row.sheet_name)).toUpperCase();
+              if (!groupedDelta.has(up)) groupedDelta.set(up, []);
+              groupedDelta.get(up)!.push(row.payload);
+            }
+          }
+          for (const up of changedUpperNames) {
+            const lm = liveMetaByUpper.get(up);
+            const rows = groupedDelta.get(up) || [];
+            supabaseSheetSnapshotMap.set(up, {
+              canonical: resolveCanonicalSheetName(up),
+              rows,
+              maxUpdatedAt: lm?.maxUpd || "",
+              rowCount: lm?.cnt || rows.length
+            });
+          }
+        }
+
+        for (const [up, snap] of supabaseSheetSnapshotMap.entries()) {
+          if (excludeSet.has(up)) continue;
+          sheetMap[snap.canonical] = snap.rows;
+          if (snap.canonical !== up) sheetMap[up] = snap.rows;
+          totalRows += snap.rows.length;
+        }
+        if (totalRows > 0) {
+          const uniqueSheetNames = new Set(Object.keys(sheetMap).map((k) => k.toUpperCase()));
+          return { sheetMap, sheetCount: uniqueSheetNames.size, totalRows, via: "pg" };
+        }
+      }
+
+      // Cold initial load (or empty snapshot): fetch full rows + per-sheet signatures in parallel
+      const excludeArr = Array.from(excludeSet);
+      const [qRes, sigAllRes] = await Promise.all([
+        excludeArr.length > 0
+          ? pgPool.query(
+              `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
+               WHERE NOT (UPPER(sheet_name) = ANY($1::text[]))
+               ORDER BY updated_at ASC`,
+              [excludeArr]
+            )
+          : pgPool.query(
+              `SELECT sheet_name, payload FROM "${safeSchema}"."erp_sheet_records"
+               ORDER BY updated_at ASC`
+            ),
+        pgPool.query(
+          `SELECT sheet_name, MAX(updated_at)::text AS max_upd, COUNT(*)::int AS cnt
+           FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name <> '__SHEET_META__'
+           GROUP BY sheet_name`
+        )
+      ]);
+
       for (const row of qRes.rows || []) {
         if (row?.sheet_name && row?.payload) {
           addRowToSheetMap(String(row.sheet_name), row.payload);
         }
       }
+
+      const sigByUpper = new Map<string, { maxUpd: string; cnt: number }>();
+      for (const sr of sigAllRes.rows || []) {
+        const up = resolveCanonicalSheetName(String(sr.sheet_name || "")).toUpperCase();
+        if (!up) continue;
+        const maxUpd = sr.max_upd ? String(sr.max_upd) : "";
+        const cnt = Number(sr.cnt || 0);
+        const cur = sigByUpper.get(up);
+        if (!cur) sigByUpper.set(up, { maxUpd, cnt });
+        else sigByUpper.set(up, { maxUpd: maxUpd > cur.maxUpd ? maxUpd : cur.maxUpd, cnt: cur.cnt + cnt });
+      }
+      for (const [k, rows] of Object.entries(sheetMap)) {
+        const up = k.toUpperCase();
+        if (k === up || k === resolveCanonicalSheetName(k)) {
+          const sig = sigByUpper.get(up);
+          if (sig && rows.length > 0) {
+            supabaseSheetSnapshotMap.set(up, {
+              canonical: resolveCanonicalSheetName(k),
+              rows,
+              maxUpdatedAt: sig.maxUpd,
+              rowCount: sig.cnt
+            });
+          }
+        }
+      }
+
       if (totalRows === 0 && emptyMarkedSheets.size === 0) {
         return null;
       }
@@ -1698,32 +1880,116 @@ async function getSupabaseMirroredStats(): Promise<{ sheetsCount: number; totalR
   }
 }
 
+function patchInMemorySheetCaches(
+  spreadsheetId: string,
+  sheetName: string,
+  nextRows: any[]
+): void {
+  const canonical = resolveCanonicalSheetName(sheetName);
+  const upper = canonical.toUpperCase();
+  const now = Date.now();
+
+  recentSheetUpdates.set(upper, { rows: nextRows, timestamp: now });
+  if (spreadsheetId) {
+    sheetDataCache.set(`${spreadsheetId}:${upper}`, { rows: nextRows, timestamp: now });
+  }
+  if (nextRows.length > 0) {
+    supabaseEmptySheetCache.delete(upper);
+  }
+  // Invalidate snapshot signature for ONLY this sheet so next meta diff sees PG change or stays fast
+  supabaseSheetSnapshotMap.delete(upper);
+
+  for (const [k, entry] of syncSheetsResponseCache.entries()) {
+    if (entry.sheetsUpper.includes(upper)) {
+      syncSheetsResponseCache.delete(k);
+    }
+  }
+
+  if (bulkSyncCache && (!spreadsheetId || bulkSyncCache.spreadsheetId === spreadsheetId)) {
+    bulkSyncCache.sheetMap[canonical] = nextRows;
+    if (canonical !== upper) bulkSyncCache.sheetMap[upper] = nextRows;
+    bulkSyncCache.gzipBuffer = undefined;
+    if (bulkSyncCache.liteSheetMap) {
+      if (!LITE_EXCLUDED_SHEETS.has(upper)) {
+        bulkSyncCache.liteSheetMap[canonical] = nextRows;
+        if (canonical !== upper) bulkSyncCache.liteSheetMap[upper] = nextRows;
+      }
+      bulkSyncCache.liteGzipBuffer = undefined;
+    }
+    bulkSyncCache.timestamp = now;
+  }
+}
+
+function rowMatchesRecordIdValue(canonicalSheet: string, row: any, idKey: string, idValue: string): boolean {
+  if (!row || typeof row !== "object") return false;
+  const targetUpper = String(idValue || "").trim().toUpperCase();
+  if (!targetUpper) return false;
+  const keyLower = String(idKey || "id").trim().toLowerCase();
+  const candidateVals: string[] = [];
+  if (row[idKey] !== undefined) candidateVals.push(String(row[idKey]));
+  for (const [k, v] of Object.entries(row)) {
+    if (k.toLowerCase() === keyLower) candidateVals.push(String(v ?? ""));
+  }
+  const sheetPks = SHEET_PRIMARY_KEY_MAP[canonicalSheet.toUpperCase()] || ["id"];
+  for (const pk of sheetPks) {
+    if (row[pk] !== undefined) candidateVals.push(String(row[pk]));
+  }
+  const stableId = deriveStableRecordId(canonicalSheet, row, 0);
+  candidateVals.push(stableId, stableId.replace(`${canonicalSheet}:`, ""));
+  return candidateVals.some((cv) => cv.trim().toUpperCase() === targetUpper);
+}
+
 async function updateRecordInSupabase(
   sheetName: string,
   idKey: string,
   idValue: string,
   patch: Record<string, any>
-): Promise<{ updated: boolean; mergedRow: Record<string, any> }> {
+): Promise<{ updated: boolean; mergedRow: Record<string, any>; nextRows?: any[] }> {
   const canonicalSheet = resolveCanonicalSheetName(sheetName);
-  const existingRes = await readSheetFromSupabase(canonicalSheet);
-  const existingRows = existingRes?.rows || [];
-  const targetUpper = String(idValue || "").trim().toUpperCase();
-  const keyLower = String(idKey || "id").trim().toLowerCase();
+  const upperSheet = canonicalSheet.toUpperCase();
+  const defaultSsId = readSettings().spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
+
+  // 1. Check warm RAM caches first to avoid downloading the whole table from Postgres
+  let cachedRows: any[] | null =
+    recentSheetUpdates.get(upperSheet)?.rows ||
+    sheetDataCache.get(`${defaultSsId}:${upperSheet}`)?.rows ||
+    supabaseSheetSnapshotMap.get(upperSheet)?.rows ||
+    null;
 
   let matchedRow: Record<string, any> | null = null;
-  for (const row of existingRows) {
-    if (!row || typeof row !== "object") continue;
-    const candidateVals: string[] = [];
-    if (row[idKey] !== undefined) candidateVals.push(String(row[idKey]));
-    for (const [k, v] of Object.entries(row)) {
-      if (k.toLowerCase() === keyLower) candidateVals.push(String(v ?? ""));
+  if (cachedRows) {
+    matchedRow = cachedRows.find((r) => rowMatchesRecordIdValue(canonicalSheet, r, idKey, idValue)) || null;
+  }
+
+  // 2. If not found in warm RAM, try a fast targeted 1-row SQL lookup by record_id BEFORE falling back to full-sheet read
+  if (!matchedRow) {
+    const pgPool = getSupabasePgPool();
+    const { config } = resolveSupabaseRuntimeConfig();
+    const safeSchema = sanitizeSafeSchemaName(config.schemaName);
+    const lookupVariants = resolveSheetLookupVariants(sheetName);
+    const directRecIds = Array.from(new Set([
+      `${canonicalSheet}:${idValue}`,
+      `${upperSheet}:${idValue}`,
+      idValue
+    ].filter(Boolean)));
+    if (pgPool) {
+      const singleRes = await pgPool.query(
+        `SELECT payload FROM "${safeSchema}"."erp_sheet_records"
+         WHERE sheet_name = ANY($1::text[]) AND record_id = ANY($2::text[])
+         LIMIT 1`,
+        [lookupVariants, directRecIds]
+      ).catch(() => null);
+      if (singleRes?.rows?.[0]?.payload && typeof singleRes.rows[0].payload === "object") {
+        matchedRow = singleRes.rows[0].payload;
+      }
     }
-    const stableId = deriveStableRecordId(canonicalSheet, row, 0);
-    candidateVals.push(stableId, stableId.replace(`${canonicalSheet}:`, ""));
-    if (candidateVals.some((cv) => cv.trim().toUpperCase() === targetUpper)) {
-      matchedRow = row;
-      break;
-    }
+  }
+
+  // 3. Only if both RAM and targeted record_id miss, read sheet from Supabase
+  if (!matchedRow && !cachedRows) {
+    const existingRes = await readSheetFromSupabase(canonicalSheet);
+    cachedRows = existingRes?.rows || [];
+    matchedRow = cachedRows.find((r) => rowMatchesRecordIdValue(canonicalSheet, r, idKey, idValue)) || null;
   }
 
   const rawMergedRow = matchedRow
@@ -1732,7 +1998,22 @@ async function updateRecordInSupabase(
   const mergedRow = canonicalizeSheetRow(canonicalSheet, rawMergedRow);
 
   const res = await mirrorRecordsToSupabase(canonicalSheet, [mergedRow], { forceEvenIfStandby: true });
-  return { updated: res.mirrored, mergedRow };
+
+  let nextRows: any[] | undefined;
+  if (res.mirrored && cachedRows) {
+    let replaced = false;
+    nextRows = cachedRows.map((r) => {
+      if (!replaced && rowMatchesRecordIdValue(canonicalSheet, r, idKey, idValue)) {
+        replaced = true;
+        return mergedRow;
+      }
+      return r;
+    });
+    if (!replaced) {
+      nextRows = [...nextRows, mergedRow];
+    }
+  }
+  return { updated: res.mirrored, mergedRow, nextRows };
 }
 
 async function deleteRecordInSupabase(
@@ -1741,34 +2022,76 @@ async function deleteRecordInSupabase(
   idValue: string
 ): Promise<{ deletedCount: number; remainingRows: any[] }> {
   const canonicalSheet = resolveCanonicalSheetName(sheetName);
-  const targetUpper = String(idValue || "").trim().toUpperCase();
-  const keyLower = String(idKey || "id").trim().toLowerCase();
-  const existingRes = await readSheetFromSupabase(canonicalSheet);
-  const existingRows = existingRes?.rows || [];
+  const upperSheet = canonicalSheet.toUpperCase();
+  const defaultSsId = readSettings().spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
 
-  const remainingRows = existingRows.filter((row: any) => {
-    if (!row || typeof row !== "object") return false;
-    const candidateVals: string[] = [];
-    if (row[idKey] !== undefined) candidateVals.push(String(row[idKey]));
-    for (const [k, v] of Object.entries(row)) {
-      if (k.toLowerCase() === keyLower) candidateVals.push(String(v ?? ""));
+  let existingRows: any[] | null =
+    recentSheetUpdates.get(upperSheet)?.rows ||
+    sheetDataCache.get(`${defaultSsId}:${upperSheet}`)?.rows ||
+    supabaseSheetSnapshotMap.get(upperSheet)?.rows ||
+    null;
+
+  if (!existingRows) {
+    const existingRes = await readSheetFromSupabase(canonicalSheet);
+    existingRows = existingRes?.rows || [];
+  }
+
+  const idsToDelete = new Set<string>([
+    `${canonicalSheet}:${idValue}`,
+    `${upperSheet}:${idValue}`,
+    idValue
+  ]);
+  const remainingRows: any[] = [];
+  for (let idx = 0; idx < existingRows.length; idx++) {
+    const row = existingRows[idx];
+    if (rowMatchesRecordIdValue(canonicalSheet, row, idKey, idValue)) {
+      idsToDelete.add(deriveStableRecordId(canonicalSheet, row, idx));
+    } else if (row && typeof row === "object") {
+      remainingRows.push(row);
     }
-    const sheetPks = SHEET_PRIMARY_KEY_MAP[canonicalSheet.toUpperCase()] || ["id"];
-    for (const pk of sheetPks) {
-      if (row[pk] !== undefined) candidateVals.push(String(row[pk]));
-    }
-    const stableId = deriveStableRecordId(canonicalSheet, row, 0);
-    candidateVals.push(stableId, stableId.replace(`${canonicalSheet}:`, ""));
-    return !candidateVals.some((cv) => cv.trim().toUpperCase() === targetUpper);
-  });
+  }
 
   const deletedCount = Math.max(0, existingRows.length - remainingRows.length);
-  if (deletedCount > 0 || remainingRows.length === 0) {
-    await mirrorRecordsToSupabase(canonicalSheet, remainingRows, {
-      forceEvenIfStandby: true,
-      replaceSheet: true
-    });
+  const ready = await ensureSupabaseMirrorReady();
+  if (ready) {
+    const { config } = resolveSupabaseRuntimeConfig();
+    const safeSchema = sanitizeSafeSchemaName(config.schemaName);
+    const lookupVariants = resolveSheetLookupVariants(sheetName);
+    const deleteIdsArr = Array.from(idsToDelete).filter(Boolean);
+    const pgPool = getSupabasePgPool();
+
+    if (pgPool) {
+      if (deleteIdsArr.length > 0) {
+        await pgPool.query(
+          `DELETE FROM "${safeSchema}"."erp_sheet_records"
+           WHERE sheet_name = ANY($1::text[]) AND record_id = ANY($2::text[])`,
+          [lookupVariants, deleteIdsArr]
+        );
+      }
+      if (remainingRows.length === 0) {
+        await mirrorRecordsToSupabase(canonicalSheet, [], {
+          forceEvenIfStandby: true,
+          replaceSheet: true
+        });
+      }
+    } else {
+      const sbClient = getSupabaseAdminClient();
+      if (sbClient && deleteIdsArr.length > 0) {
+        await sbClient
+          .from("erp_sheet_records")
+          .delete()
+          .in("sheet_name", lookupVariants)
+          .in("record_id", deleteIdsArr);
+      }
+      if (remainingRows.length === 0) {
+        await mirrorRecordsToSupabase(canonicalSheet, [], {
+          forceEvenIfStandby: true,
+          replaceSheet: true
+        });
+      }
+    }
   }
+
   return { deletedCount, remainingRows };
 }
 
@@ -1830,6 +2153,7 @@ function formatMaskedSupabaseConfig() {
 }
 
 let sharedAppProbeCache: { url: string; live: boolean; checkedAt: number } | null = null;
+let sharedAppProbeInFlight = false;
 
 async function isSharedPublicUrlLive(targetUrl: string): Promise<boolean> {
   if (!targetUrl || targetUrl.includes("localhost") || targetUrl.includes("127.0.0.1")) {
@@ -1842,7 +2166,7 @@ async function isSharedPublicUrlLive(targetUrl: string): Promise<boolean> {
   if (
     sharedAppProbeCache &&
     sharedAppProbeCache.url === targetUrl &&
-    now - sharedAppProbeCache.checkedAt < 30000
+    now - sharedAppProbeCache.checkedAt < 60000
   ) {
     return sharedAppProbeCache.live;
   }
@@ -1860,8 +2184,34 @@ async function isSharedPublicUrlLive(targetUrl: string): Promise<boolean> {
   return live;
 }
 
+function getSharedPublicUrlLiveNonBlocking(targetUrl: string): boolean {
+  if (!targetUrl || targetUrl.includes("localhost") || targetUrl.includes("127.0.0.1")) {
+    return false;
+  }
+  if (!targetUrl.includes("ais-pre-") && !targetUrl.includes("ais-dev-")) {
+    return true;
+  }
+  const now = Date.now();
+  const isFresh = Boolean(
+    sharedAppProbeCache &&
+    sharedAppProbeCache.url === targetUrl &&
+    now - sharedAppProbeCache.checkedAt < 60000
+  );
+  if (!isFresh && !sharedAppProbeInFlight) {
+    sharedAppProbeInFlight = true;
+    isSharedPublicUrlLive(targetUrl)
+      .catch(() => false)
+      .finally(() => {
+        sharedAppProbeInFlight = false;
+      });
+  }
+  return sharedAppProbeCache && sharedAppProbeCache.url === targetUrl
+    ? sharedAppProbeCache.live
+    : true;
+}
+
 // API Routes
-app.get("/api/settings", async (req, res) => {
+app.get("/api/settings", (req, res) => {
   const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").trim();
   const rawProto = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
   const envPublic = String(
@@ -1876,7 +2226,7 @@ app.get("/api/settings", async (req, res) => {
     ? envPublic.replace(/^(https?:\/\/)ais-dev-/i, "$1ais-pre-")
     : derivedOrigin
   ).replace(/\/+$/, "");
-  const sharedAppLive = await isSharedPublicUrlLive(publicAppUrl);
+  const sharedAppLive = getSharedPublicUrlLiveNonBlocking(publicAppUrl);
 
   res.json({
     ...readSettings(),
@@ -2373,10 +2723,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                 replaceSheet: !isAppendMode
               });
               if (mirrorRes.mirrored) {
-                recentSheetUpdates.set(upperTbl, { rows: nextRows, timestamp: Date.now() });
-                if (proxySsId) {
-                  sheetDataCache.set(`${proxySsId}:${upperTbl}`, { rows: nextRows, timestamp: Date.now() });
-                }
+                patchInMemorySheetCaches(proxySsId, canonicalTbl, nextRows);
                 if (["UJIAN", "CBT_UJIAN", "JADWAL_UJIAN", "TOKEN", "CBT_TOKEN"].includes(upperTbl) && forceTruncate) {
                   if (nextRows.length === 0) {
                     ["UJIAN", "CBT_UJIAN", "JADWAL_UJIAN", "TOKEN", "CBT_TOKEN"].forEach((alias) => {
@@ -2387,7 +2734,6 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                     nextRows.forEach((r: any) => clearDeletedUjianTombstones([r?.UjianID, r?.JadwalID, r?.sesiId, r?.id]));
                   }
                 }
-                bulkSyncCache = null;
                 enqueueGasProxyBackup(
                   targetUrl,
                   { ...parsedPayloadObj, data: nextRows, ...(parsedPayloadObj.records ? { records: nextRows } : {}), ...(parsedPayloadObj.rows ? { rows: nextRows } : {}) },
@@ -2426,7 +2772,13 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               replaceSheet: false
             });
             if (mirrorRes.mirrored) {
-              const existingRows = await getFullSheetRows(canonicalTbl, proxySsId, targetUrl, { preferCacheMs: 15000 }).catch(() => [] as any[]);
+              const warmRows =
+                recentSheetUpdates.get(upperTbl)?.rows ||
+                (proxySsId ? sheetDataCache.get(`${proxySsId}:${upperTbl}`)?.rows : undefined) ||
+                supabaseSheetSnapshotMap.get(upperTbl)?.rows;
+              const existingRows = Array.isArray(warmRows)
+                ? warmRows
+                : await getFullSheetRows(canonicalTbl, proxySsId, targetUrl, { preferCacheMs: 15000 }).catch(() => [] as any[]);
               const dedupMerged = [...existingRows];
               recsToInsert.forEach((nr) => {
                 const nId = deriveStableRecordId(canonicalTbl, nr, 0);
@@ -2434,9 +2786,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
                 if (idx >= 0) dedupMerged[idx] = canonicalizeSheetRow(canonicalTbl, { ...dedupMerged[idx], ...nr });
                 else dedupMerged.push(nr);
               });
-              recentSheetUpdates.set(upperTbl, { rows: dedupMerged, timestamp: Date.now() });
-              if (proxySsId) sheetDataCache.set(`${proxySsId}:${upperTbl}`, { rows: dedupMerged, timestamp: Date.now() });
-              bulkSyncCache = null;
+              patchInMemorySheetCaches(proxySsId, canonicalTbl, dedupMerged);
               enqueueGasProxyBackup(
                 targetUrl,
                 { ...parsedPayloadObj, recordData: Array.isArray(singleRec) ? recsToInsert : recsToInsert[0] },
@@ -2464,15 +2814,14 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
             const cleanPatch = canonicalizeSheetRow(canonicalTbl, patchRec);
             const updRes = await updateRecordInSupabase(canonicalTbl, idKey, idVal, cleanPatch);
             if (updRes.updated) {
-              const refreshed = await readSheetFromSupabase(canonicalTbl);
-              if (refreshed) {
-                recentSheetUpdates.set(upperTbl, { rows: refreshed.rows, timestamp: Date.now() });
-                if (proxySsId) sheetDataCache.set(`${proxySsId}:${upperTbl}`, { rows: refreshed.rows, timestamp: Date.now() });
+              if (Array.isArray(updRes.nextRows)) {
+                patchInMemorySheetCaches(proxySsId, canonicalTbl, updRes.nextRows);
               } else {
                 recentSheetUpdates.delete(upperTbl);
                 if (proxySsId) sheetDataCache.delete(`${proxySsId}:${upperTbl}`);
+                supabaseSheetSnapshotMap.delete(upperTbl);
+                bulkSyncCache = null;
               }
-              bulkSyncCache = null;
               enqueueGasProxyBackup(targetUrl, { ...parsedPayloadObj, recordData: updRes.mergedRow }, `UPDATE:${canonicalTbl}`);
               return res.json({
                 success: true,
@@ -2500,9 +2849,7 @@ const handleGasProxy = async (req: express.Request, res: express.Response) => {
               recordDeletedSoalTombstones([idVal]);
             }
             const delRes = await deleteRecordInSupabase(canonicalTbl, idKey, idVal);
-            recentSheetUpdates.set(upperTbl, { rows: delRes.remainingRows, timestamp: Date.now() });
-            if (proxySsId) sheetDataCache.set(`${proxySsId}:${upperTbl}`, { rows: delRes.remainingRows, timestamp: Date.now() });
-            bulkSyncCache = null;
+            patchInMemorySheetCaches(proxySsId, canonicalTbl, delRes.remainingRows);
             enqueueGasProxyBackup(targetUrl, parsedPayloadObj, `DELETE:${canonicalTbl}`);
             return res.json({
               success: true,
@@ -3450,12 +3797,20 @@ function normalizeRawGasRow<T extends Record<string, any>>(row: T): T {
 
 function mergeWithRecentUpdates(sheetName: string, rawBaseRows: any[]): any[] {
   const targetKey = sheetName.trim().toUpperCase();
+  const cached = recentSheetUpdates.get(targetKey);
+  if (
+    cached &&
+    Array.isArray(cached.rows) &&
+    cached.rows === rawBaseRows &&
+    !['BANK_SOAL', 'SOAL', 'UJIAN', 'CBT_UJIAN', 'JADWAL_UJIAN', 'TOKEN', 'CBT_TOKEN'].includes(targetKey)
+  ) {
+    return rawBaseRows;
+  }
   const sanitizedRaw = targetKey === 'BANK_SOAL'
     ? (Array.isArray(rawBaseRows) ? rawBaseRows.filter(r => !isDummyBankSoalRecord(r)) : [])
     : (Array.isArray(rawBaseRows) ? rawBaseRows : []);
   const baseRows = filterTombstonedCbtRows(targetKey, sanitizedRaw);
 
-  const cached = recentSheetUpdates.get(targetKey);
   if (!cached || !Array.isArray(cached.rows)) {
     return baseRows;
   }
@@ -3652,7 +4007,7 @@ app.get("/api/sheet-data/:sheetName", async (req, res) => {
           if (sbRes && (sbRes.rows.length > 0 || sbRes.emptyMarked)) {
             let rows = sbRes.rows;
             if (sheetName === 'SOAL') {
-              rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+              rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
             }
             sheetDataCache.set(cacheKey, { rows, timestamp: Date.now() });
             return { rows, source: `supabase-primary-${sbRes.via}` };
@@ -3682,7 +4037,7 @@ app.get("/api/sheet-data/:sheetName", async (req, res) => {
               if (Array.isArray(rawRows)) {
                 let cleanedRows = normalizeRawGasSheetRows(rawRows);
                 if (sheetName === 'SOAL') {
-                  cleanedRows = cleanedRows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+                  cleanedRows = cleanedRows.filter((r: any) => Boolean(extractQuestionText(r)));
                 }
                 const recent = recentSheetUpdates.get(sheetName);
                 if (recent && recent.rows && recent.rows.length > 0 && recent.rows.length <= 5 && cleanedRows.length > 10 && sheetName !== 'BANK_SOAL' && sheetName !== 'SOAL') {
@@ -3717,7 +4072,7 @@ app.get("/api/sheet-data/:sheetName", async (req, res) => {
               if (!csvText.startsWith('<!DOCTYPE html>') && !csvText.startsWith('<html')) {
                 let rows = parseCsvToObjects(csvText);
                 if (sheetName === 'SOAL') {
-                  rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+                  rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
                 }
                 sheetDataCache.set(cacheKey, { rows, gid, timestamp: Date.now() });
                 mirrorSeededFallback(rows);
@@ -3756,7 +4111,7 @@ app.get("/api/sheet-data/:sheetName", async (req, res) => {
             if (!csvText.startsWith('<!DOCTYPE html>') && !csvText.startsWith('<html')) {
               let rows = parseCsvToObjects(csvText);
               if (sheetName === 'SOAL') {
-                rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+                rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
               }
               const recent = recentSheetUpdates.get(sheetName);
               if (recent && recent.rows && recent.rows.length > 0 && recent.rows.length <= 5 && rows.length > 10 && sheetName !== 'BANK_SOAL' && sheetName !== 'SOAL') {
@@ -3879,29 +4234,36 @@ app.post("/api/cbt/save-question", async (req, res) => {
       recordDeletedSoalTombstones(candidateIds);
       const deletedUpperSet = new Set(candidateIds.map((c) => c.toUpperCase()));
 
-      // Immediately prune deleted question from recentSheetUpdates & sheetDataCache
-      const recentSoal = recentSheetUpdates.get('SOAL');
-      if (recentSoal && Array.isArray(recentSoal.rows)) {
-        recentSheetUpdates.set('SOAL', {
-          rows: recentSoal.rows.filter((r) => !getRowSoalIds(r).some((id) => deletedUpperSet.has(id))),
-          timestamp: Date.now()
-        });
+      // Immediately prune deleted question from recentSheetUpdates, sheetDataCache & bulkSyncCache
+      const warmSoalRows =
+        recentSheetUpdates.get('SOAL')?.rows ||
+        sheetDataCache.get(`${spreadsheetId}:SOAL`)?.rows ||
+        supabaseSheetSnapshotMap.get('SOAL')?.rows;
+      if (Array.isArray(warmSoalRows)) {
+        const nextSoalRows = warmSoalRows.filter((r) => !getRowSoalIds(r).some((id) => deletedUpperSet.has(id)));
+        patchInMemorySheetCaches(spreadsheetId, 'SOAL', nextSoalRows);
+      } else {
+        sheetDataCache.delete(`${spreadsheetId}:SOAL`);
+        supabaseSheetSnapshotMap.delete('SOAL');
+        bulkSyncCache = null;
       }
-      sheetDataCache.delete(`${spreadsheetId}:SOAL`);
-      sheetDataCache.delete(`${spreadsheetId}:BANK_SOAL`);
-      bulkSyncCache = null;
 
       if (useSbPrimary) {
-        for (const cid of candidateIds) {
-          await deleteRecordInSupabase('SOAL', 'DetailSoalID', cid);
-          enqueueGasProxyBackup(scriptUrl, {
-            action: "DELETE",
-            sheetName: "SOAL",
-            idKey: "DetailSoalID",
-            idValue: cid,
-            spreadsheetId
-          }, "CBT_DEL_SOAL");
+        await deleteRecordInSupabase('SOAL', 'DetailSoalID', candidateIds[0]);
+        if (candidateIds.length > 1) {
+          await Promise.all(
+            candidateIds.slice(1).map((cid) =>
+              deleteRecordInSupabase('SOAL', 'DetailSoalID', cid).catch(() => null)
+            )
+          );
         }
+        enqueueGasProxyBackup(scriptUrl, {
+          action: "DELETE",
+          sheetName: "SOAL",
+          idKey: "DetailSoalID",
+          idValue: candidateIds[0],
+          spreadsheetId
+        }, "CBT_DEL_SOAL");
         if (bankPackage && (bankPackage.BankSoalID || bankPackage.id)) {
           const bankId = String(bankPackage.BankSoalID || bankPackage.id).trim();
           const nextSoalList = Array.isArray(bankPackage.soalList) ? bankPackage.soalList : [];
@@ -3914,7 +4276,12 @@ app.post("/api/cbt/save-question", async (req, res) => {
             SoalJSON: nextSoalJson,
             UpdatedAt: nowIso
           };
-          await updateRecordInSupabase('BANK_SOAL', 'BankSoalID', bankId, bankPatch);
+          const updBank = await updateRecordInSupabase('BANK_SOAL', 'BankSoalID', bankId, bankPatch);
+          if (updBank.updated && Array.isArray(updBank.nextRows)) {
+            patchInMemorySheetCaches(spreadsheetId, 'BANK_SOAL', updBank.nextRows);
+          } else {
+            sheetDataCache.delete(`${spreadsheetId}:BANK_SOAL`);
+          }
           enqueueGasProxyBackup(scriptUrl, {
             action: "UPDATE",
             sheetName: "BANK_SOAL",
@@ -4007,27 +4374,37 @@ app.post("/api/cbt/save-question", async (req, res) => {
         return res.status(400).json({ success: false, error: "Tidak ada butir soal yang dikirim." });
       }
 
-      const bankId = bankPackage?.BankSoalID || bankPackage?.id || `BNK-${Date.now()}`;
-      const formattedList = questions.map((q) => ({
-        DetailSoalID: q.DetailSoalID || `SOAL-${bankId}-${q.id || q.NomorSoal || Date.now()}`,
-        UjianID: q.UjianID || bankId,
-        BankSoalID: bankId,
-        MataPelajaran: bankPackage?.mapel || bankPackage?.Mapel || '',
-        Kelas: String(bankPackage?.kelas || bankPackage?.Kelas || ''),
-        Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || 'Paket C',
-        NomorSoal: q.id || q.NomorSoal || 1,
-        Pertanyaan: q.pertanyaan || q.Pertanyaan || '',
-        TipeSoal: q.tipe || q.TipeSoal || 'Pilihan Ganda',
-        PilihanA: q.opsi?.a || q.PilihanA || '',
-        PilihanB: q.opsi?.b || q.PilihanB || '',
-        PilihanC: q.opsi?.c || q.PilihanC || '',
-        PilihanD: q.opsi?.d || q.PilihanD || '',
-        PilihanE: q.opsi?.e || q.PilihanE || '',
-        KunciJawaban: String(q.kunci || q.KunciJawaban || 'a').toLowerCase(),
-        PembahasanRasional: q.pembahasan || q.PembahasanRasional || '',
-        Bobot: q.bobot || q.Bobot || 5,
-        CreatedAt: q.CreatedAt || new Date().toISOString()
-      }));
+      const bankId = pickNonEmptyString(bankPackage?.BankSoalID, bankPackage?.id) || `BNK-${Date.now()}`;
+      const formattedList = questions
+        .filter((q) => Boolean(extractQuestionText(q)))
+        .map((q, qIdx) => {
+          const qNum = resolvePositiveQuestionNumber(q, qIdx);
+          const rawDetailId = pickNonEmptyString(q?.DetailSoalID, q?.SOAL_ID);
+          const detailId = rawDetailId && !/-nan$/i.test(rawDetailId) ? rawDetailId : `SOAL-${bankId}-${qNum}`;
+          const { parsedOptions, opsiObj } = extractQuestionOptions(q);
+          const keyStr = serializeQuestionKey(extractQuestionKey(q));
+          return canonicalizeSheetRow('SOAL', {
+            DetailSoalID: detailId,
+            UjianID: q.UjianID || bankId,
+            BankSoalID: bankId,
+            MataPelajaran: bankPackage?.mapel || bankPackage?.Mapel || q.MataPelajaran || '',
+            Kelas: String(bankPackage?.kelas || bankPackage?.Kelas || q.Kelas || ''),
+            Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || q.Jenjang || 'Paket C',
+            NomorSoal: qNum,
+            Pertanyaan: extractQuestionText(q),
+            TipeSoal: extractQuestionType(q),
+            PilihanA: opsiObj.a,
+            PilihanB: opsiObj.b,
+            PilihanC: opsiObj.c,
+            PilihanD: opsiObj.d,
+            PilihanE: opsiObj.e,
+            OptionsJSON: JSON.stringify(parsedOptions),
+            KunciJawaban: keyStr,
+            PembahasanRasional: pickNonEmptyString(q.pembahasan, q.PembahasanRasional, q.Pembahasan),
+            Bobot: Number(q.BOBOT ?? q.Bobot ?? q.bobot ?? 5) || 5,
+            CreatedAt: q.CreatedAt || new Date().toISOString()
+          });
+        });
 
       if (useSbPrimary) {
         await mirrorRecordsToSupabase('SOAL', formattedList, { forceEvenIfStandby: true, replaceSheet: false });
@@ -4112,29 +4489,34 @@ app.post("/api/cbt/save-question", async (req, res) => {
     }
 
     // Default: Single CREATE or UPDATE
-    const bankId = bankPackage?.BankSoalID || bankPackage?.id || `BNK-${Date.now()}`;
-    const qId = question?.DetailSoalID || `SOAL-${bankId}-${question?.id || question?.NomorSoal || Date.now()}`;
+    const bankId = pickNonEmptyString(bankPackage?.BankSoalID, bankPackage?.id, question?.BankSoalID) || `BNK-${Date.now()}`;
+    const qNum = resolvePositiveQuestionNumber(question, 0);
+    const rawQId = pickNonEmptyString(question?.DetailSoalID, question?.SOAL_ID);
+    const qId = rawQId && !/-nan$/i.test(rawQId) ? rawQId : `SOAL-${bankId}-${qNum}`;
+    const singleOpts = extractQuestionOptions(question || {});
+    const singleKeyStr = serializeQuestionKey(extractQuestionKey(question || {}));
 
     const recordData = canonicalizeSheetRow('SOAL', {
       DetailSoalID: qId,
       UjianID: question?.UjianID || bankId,
       BankSoalID: bankId,
-      MataPelajaran: bankPackage?.mapel || bankPackage?.Mapel || '',
-      Kelas: String(bankPackage?.kelas || bankPackage?.Kelas || ''),
-      Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || 'Paket C',
-      NomorSoal: question?.id || question?.NomorSoal || 1,
-      Pertanyaan: question?.pertanyaan || question?.Pertanyaan || '',
-      LinkGambar: question?.LinkGambar || question?.gambar || '',
-      GambarIlustrasiUrl: question?.GambarIlustrasiUrl || question?.GAMBAR_URL || '',
-      TipeSoal: question?.tipe || question?.TipeSoal || 'Pilihan Ganda',
-      PilihanA: question?.opsi?.a || question?.PilihanA || '',
-      PilihanB: question?.opsi?.b || question?.PilihanB || '',
-      PilihanC: question?.opsi?.c || question?.PilihanC || '',
-      PilihanD: question?.opsi?.d || question?.PilihanD || '',
-      PilihanE: question?.opsi?.e || question?.PilihanE || '',
-      KunciJawaban: String(question?.kunci || question?.KunciJawaban || 'a').toLowerCase(),
-      PembahasanRasional: question?.pembahasan || question?.PembahasanRasional || '',
-      Bobot: question?.bobot || question?.Bobot || 5,
+      MataPelajaran: bankPackage?.mapel || bankPackage?.Mapel || question?.MataPelajaran || '',
+      Kelas: String(bankPackage?.kelas || bankPackage?.Kelas || question?.Kelas || ''),
+      Jenjang: bankPackage?.jenjang || bankPackage?.Jenjang || question?.Jenjang || 'Paket C',
+      NomorSoal: qNum,
+      Pertanyaan: extractQuestionText(question || {}),
+      LinkGambar: pickNonEmptyString(question?.LinkGambar, question?.gambar, question?.GAMBAR_URL),
+      GambarIlustrasiUrl: pickNonEmptyString(question?.GambarIlustrasiUrl, question?.GAMBAR_URL, question?.gambar),
+      TipeSoal: extractQuestionType(question || {}),
+      PilihanA: singleOpts.opsiObj.a,
+      PilihanB: singleOpts.opsiObj.b,
+      PilihanC: singleOpts.opsiObj.c,
+      PilihanD: singleOpts.opsiObj.d,
+      PilihanE: singleOpts.opsiObj.e,
+      OptionsJSON: JSON.stringify(singleOpts.parsedOptions),
+      KunciJawaban: singleKeyStr,
+      PembahasanRasional: pickNonEmptyString(question?.pembahasan, question?.PembahasanRasional, question?.Pembahasan),
+      Bobot: Number(question?.BOBOT ?? question?.Bobot ?? question?.bobot ?? 5) || 5,
       IsRequired: question?.IsRequired !== undefined ? String(question.IsRequired).toUpperCase() : 'TRUE',
       CreatedAt: question?.CreatedAt || new Date().toISOString()
     });
@@ -4249,6 +4631,109 @@ app.post("/api/cbt/save-question", async (req, res) => {
   }
 });
 
+// Helper to format a package record for Sheet BANK_SOAL (Canonical Columns Only)
+const formatBankPackageRecord = (pkg: any) => {
+  const bId = String(pkg.BankSoalID || pkg.id || `BNK-${Date.now()}`).trim();
+  const rawK = String(pkg.Kelas || pkg.kelas || '4');
+  const cleanK = rawK.replace(/[A-Za-z]/g, '').trim() || '4';
+  let parsedFromJson: any[] = [];
+  if (typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.trim().startsWith('[')) {
+    try {
+      const p = JSON.parse(pkg.SoalJSON);
+      if (Array.isArray(p)) parsedFromJson = p;
+    } catch {}
+  }
+  const rawSoalArr = Array.isArray(pkg.soalList) ? pkg.soalList : [];
+  const mergedSoal = mergeBankAndSheetQuestions(parsedFromJson, rawSoalArr, bId);
+  const cleanSoal = mergedSoal.length > 0 ? mergedSoal : rawSoalArr.filter((q: any) => Boolean(extractQuestionText(q)));
+  const mapelVal = pkg.mapel || pkg.Mapel || 'Mata Pelajaran';
+  const judulVal = pkg.judul || pkg.Judul || pkg.namaPaket || pkg.NamaPaket || `${pkg.jenisUjian || pkg.JenisUjian || 'Paket Soal'} — ${mapelVal}`;
+  const jenjangVal = pkg.jenjang || pkg.Jenjang || (Number(cleanK) <= 6 ? 'Paket A' : Number(cleanK) <= 9 ? 'Paket B' : 'Paket C');
+  return canonicalizeSheetRow('BANK_SOAL', {
+    BankSoalID: bId,
+    Mapel: mapelVal,
+    Kelas: cleanK,
+    Kurikulum: pkg.kurikulum || pkg.Kurikulum || 'Kurikulum Merdeka',
+    JenisAsesmen: pkg.jenisAsesmen || pkg.JenisAsesmen || pkg.jenisUjian || pkg.JenisUjian || '',
+    Durasi: Number(pkg.durasi || pkg.Durasi || pkg.durasiMenit || 60),
+    Guru: pkg.guru || pkg.Guru || 'Tim Guru',
+    JumlahSoal: cleanSoal.length || Number(pkg.jumlahSoal || pkg.JumlahSoal || 0),
+    TipeSoal: pkg.tipeSoal || pkg.TipeSoal || `${cleanSoal.length} Butir Soal`,
+    Kesulitan: pkg.kesulitan || pkg.Kesulitan || 'Sedang',
+    FolderDriveGambar: pkg.folderDriveGambar || pkg.FolderDriveGambar || '',
+    Status: pkg.status || pkg.Status || 'Siap Digunakan',
+    SoalJSON: JSON.stringify(cleanSoal),
+    CreatedAt: pkg.createdAt || pkg.CreatedAt || new Date().toISOString(),
+    UpdatedAt: new Date().toISOString(),
+    KKM: Number(pkg.kkm || pkg.KKM || 75),
+    AcakSoal: pkg.acakSoal ?? pkg.AcakSoal ?? 'YA',
+    AcakOpsi: pkg.acakOpsi ?? pkg.AcakOpsi ?? 'YA',
+    TampilkanNilai: pkg.tampilkanNilai ?? pkg.TampilkanNilai ?? 'YA',
+    Token: pkg.token || pkg.Token || '',
+    TahunAjaran: pkg.tahunAjaran || pkg.TahunAjaran || '',
+    Semester: pkg.semester || pkg.Semester || 'Ganjil',
+    Jenjang: jenjangVal,
+    Topik: pkg.topik || pkg.Topik || '',
+    KodeSubTugas: pkg.kodeSubTugas || pkg.KodeSubTugas || '',
+    SilabusID: pkg.silabusId || pkg.SilabusID || '',
+    SilabusNo: pkg.silabusNo ?? pkg.SilabusNo ?? pkg.no ?? '',
+    Bab: pkg.bab || pkg.Bab || '',
+    SubBab: pkg.subBab || pkg.SubBab || '',
+    TemaModul: pkg.temaModul || pkg.TemaModul || '',
+    Judul: judulVal,
+    NamaPaket: judulVal,
+    JenisUjian: pkg.jenisUjian || pkg.JenisUjian || pkg.jenisAsesmen || pkg.JenisAsesmen || '',
+    StatusValidasi: pkg.statusValidasi || pkg.StatusValidasi || 'TERVALIDASI',
+    VersiSoal: Number(pkg.versiSoal || pkg.VersiSoal || 1),
+    TotalBobot: Number(pkg.totalBobot || pkg.TotalBobot || 100),
+    TopikSubTugas: pkg.topikSubTugas || pkg.TopikSubTugas || ''
+  });
+};
+
+const formatSoalRowForSheet = (q: any, bId: string, pkgRecord: any, pkgJenjang: string, qIdx: number) => {
+  const qNum = resolvePositiveQuestionNumber(q, qIdx);
+  const rawDetailId = pickNonEmptyString(q?.DetailSoalID, q?.SOAL_ID);
+  const qDetailId = rawDetailId && !/-nan$/i.test(rawDetailId) ? rawDetailId : `SOAL-${bId}-${qNum}`;
+  const cleanPertanyaan = sanitizeNoModul(extractQuestionText(q));
+  const tipeSoalVal = extractQuestionType(q);
+
+  const { parsedOptions, opsiObj } = extractQuestionOptions(q);
+  const keyString = serializeQuestionKey(extractQuestionKey(q));
+  const optionsString = JSON.stringify(parsedOptions);
+  const bobotVal = Number(q.BOBOT ?? q.Bobot ?? q.bobot ?? 5) || 5;
+
+  return canonicalizeSheetRow('SOAL', {
+    DetailSoalID: qDetailId,
+    UjianID: q.UjianID || bId,
+    BankSoalID: bId,
+    MataPelajaran: q.MataPelajaran || q.MAPEL || pkgRecord.Mapel,
+    Kelas: q.Kelas || q.KELAS || pkgRecord.Kelas,
+    Jenjang: q.Jenjang || q.jenjang || pkgJenjang,
+    NomorSoal: qNum,
+    Pertanyaan: cleanPertanyaan,
+    LinkGambar: pickNonEmptyString(q.LinkGambar, q.gambar, q.GAMBAR_URL),
+    GambarIlustrasiUrl: pickNonEmptyString(q.GambarIlustrasiUrl, q.GAMBAR_URL, q.gambar),
+    TipeSoal: tipeSoalVal,
+    PilihanA: opsiObj.a,
+    PilihanB: opsiObj.b,
+    PilihanC: opsiObj.c,
+    PilihanD: opsiObj.d,
+    PilihanE: opsiObj.e,
+    KunciJawaban: keyString,
+    PembahasanRasional: pickNonEmptyString(q.pembahasan, q.PembahasanRasional, q.Pembahasan),
+    Bobot: bobotVal,
+    CreatedAt: q.CreatedAt || new Date().toISOString(),
+    UpdatedAt: new Date().toISOString(),
+    SilabusID: pkgRecord.SilabusID || q.SilabusID || '',
+    KodeSubTugas: q.KodeSubTugas || q['kode Sub Tugas'] || q.kodeSubTugas || pkgRecord.KodeSubTugas || '',
+    TemaModul: q.TemaModul || q['tema Modul'] || q.temaModul || pkgRecord.TemaModul || '',
+    TopikSubTugas: q.TopikSubTugas || q['topik Sub Tugas'] || q.topikSubTugas || pkgRecord.TopikSubTugas || '',
+    OptionsJSON: optionsString,
+    Semester: q.Semester || q.semester || pkgRecord.Semester || 'Ganjil',
+    IsRequired: q.IsRequired !== undefined ? String(q.IsRequired).toUpperCase() : 'TRUE'
+  });
+};
+
 // Dedicated endpoint to save/update/delete Bank Soal packages and all questions
 app.post("/api/cbt/save-bank-soal", async (req, res) => {
   try {
@@ -4261,117 +4746,6 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
     if (!scriptUrl && !useSbPrimary) {
       return res.status(400).json({ success: false, error: "Script URL Google Apps Script tidak terkonfigurasi." });
     }
-
-    // Helper to format a package record for Sheet BANK_SOAL (Canonical Columns Only)
-    const formatBankPackageRecord = (pkg: any) => {
-      const bId = String(pkg.BankSoalID || pkg.id || `BNK-${Date.now()}`).trim();
-      const rawK = String(pkg.Kelas || pkg.kelas || '4');
-      const cleanK = rawK.replace(/[A-Za-z]/g, '').trim() || '4';
-      const cleanSoal = Array.isArray(pkg.soalList) ? pkg.soalList : [];
-      const mapelVal = pkg.mapel || pkg.Mapel || 'Mata Pelajaran';
-      const judulVal = pkg.judul || pkg.Judul || pkg.namaPaket || pkg.NamaPaket || `${pkg.jenisUjian || pkg.JenisUjian || 'Paket Soal'} — ${mapelVal}`;
-      const jenjangVal = pkg.jenjang || pkg.Jenjang || (Number(cleanK) <= 6 ? 'Paket A' : Number(cleanK) <= 9 ? 'Paket B' : 'Paket C');
-      return canonicalizeSheetRow('BANK_SOAL', {
-        BankSoalID: bId,
-        Mapel: mapelVal,
-        Kelas: cleanK,
-        Kurikulum: pkg.kurikulum || pkg.Kurikulum || 'Kurikulum Merdeka',
-        JenisAsesmen: pkg.jenisAsesmen || pkg.JenisAsesmen || pkg.jenisUjian || pkg.JenisUjian || '',
-        Durasi: Number(pkg.durasi || pkg.Durasi || pkg.durasiMenit || 60),
-        Guru: pkg.guru || pkg.Guru || 'Tim Guru',
-        JumlahSoal: cleanSoal.length || Number(pkg.jumlahSoal || pkg.JumlahSoal || 0),
-        TipeSoal: pkg.tipeSoal || pkg.TipeSoal || `${cleanSoal.length} Butir Soal`,
-        Kesulitan: pkg.kesulitan || pkg.Kesulitan || 'Sedang',
-        FolderDriveGambar: pkg.folderDriveGambar || pkg.FolderDriveGambar || '',
-        Status: pkg.status || pkg.Status || 'Siap Digunakan',
-        SoalJSON: typeof pkg.SoalJSON === 'string' && pkg.SoalJSON.length > 5 ? pkg.SoalJSON : JSON.stringify(cleanSoal),
-        CreatedAt: pkg.createdAt || pkg.CreatedAt || new Date().toISOString(),
-        UpdatedAt: new Date().toISOString(),
-        KKM: Number(pkg.kkm || pkg.KKM || 75),
-        AcakSoal: pkg.acakSoal ?? pkg.AcakSoal ?? 'YA',
-        AcakOpsi: pkg.acakOpsi ?? pkg.AcakOpsi ?? 'YA',
-        TampilkanNilai: pkg.tampilkanNilai ?? pkg.TampilkanNilai ?? 'YA',
-        Token: pkg.token || pkg.Token || '',
-        TahunAjaran: pkg.tahunAjaran || pkg.TahunAjaran || '',
-        Semester: pkg.semester || pkg.Semester || 'Ganjil',
-        Jenjang: jenjangVal,
-        Topik: pkg.topik || pkg.Topik || '',
-        KodeSubTugas: pkg.kodeSubTugas || pkg.KodeSubTugas || '',
-        SilabusID: pkg.silabusId || pkg.SilabusID || '',
-        SilabusNo: pkg.silabusNo ?? pkg.SilabusNo ?? pkg.no ?? '',
-        Bab: pkg.bab || pkg.Bab || '',
-        SubBab: pkg.subBab || pkg.SubBab || '',
-        TemaModul: pkg.temaModul || pkg.TemaModul || '',
-        Judul: judulVal,
-        NamaPaket: judulVal,
-        JenisUjian: pkg.jenisUjian || pkg.JenisUjian || pkg.jenisAsesmen || pkg.JenisAsesmen || '',
-        StatusValidasi: pkg.statusValidasi || pkg.StatusValidasi || 'TERVALIDASI',
-        VersiSoal: Number(pkg.versiSoal || pkg.VersiSoal || 1),
-        TotalBobot: Number(pkg.totalBobot || pkg.TotalBobot || 100),
-        TopikSubTugas: pkg.topikSubTugas || pkg.TopikSubTugas || ''
-      });
-    };
-
-    const formatSoalRowForSheet = (q: any, bId: string, pkgRecord: any, pkgJenjang: string, qIdx: number) => {
-      const qNum = Number(q.id || q.NomorSoal || q.subKe || qIdx + 1);
-      const qDetailId = q.DetailSoalID || q.SOAL_ID || `SOAL-${bId}-${qNum}`;
-      const rawPertanyaan = q.pertanyaan || q.Pertanyaan || q.PERTANYAAN || '';
-      const cleanPertanyaan = sanitizeNoModul(rawPertanyaan);
-      const tipeSoalVal = q.TIPE || q.tipe || q.TipeSoal || 'PG';
-
-      let parsedOpts: any[] = [];
-      const rawOpts = q.Options !== undefined ? q.Options : (q.OptionsJSON !== undefined ? q.OptionsJSON : q.options);
-      if (Array.isArray(rawOpts)) {
-        parsedOpts = rawOpts;
-      } else if (typeof rawOpts === 'string' && rawOpts.trim().length > 0) {
-        try {
-          const p = JSON.parse(rawOpts);
-          if (Array.isArray(p)) parsedOpts = p;
-        } catch {}
-      }
-
-      const pilihanA = q.opsi?.a || q.PilihanA || q.OPSI_A || (typeof parsedOpts[0] === 'string' ? parsedOpts[0] : '') || '';
-      const pilihanB = q.opsi?.b || q.PilihanB || q.OPSI_B || (typeof parsedOpts[1] === 'string' ? parsedOpts[1] : '') || '';
-      const pilihanC = q.opsi?.c || q.PilihanC || q.OPSI_C || (typeof parsedOpts[2] === 'string' ? parsedOpts[2] : '') || '';
-      const pilihanD = q.opsi?.d || q.PilihanD || q.OPSI_D || (typeof parsedOpts[3] === 'string' ? parsedOpts[3] : '') || '';
-      const pilihanE = q.opsi?.e || q.PilihanE || q.OPSI_E || (typeof parsedOpts[4] === 'string' ? parsedOpts[4] : '') || '';
-
-      const rawKey = q.CorrectAnswer !== undefined ? q.CorrectAnswer : (q.KunciJawaban !== undefined ? q.KunciJawaban : (q.kunci ?? 'a'));
-      const keyString = typeof rawKey === 'string' ? rawKey : JSON.stringify(rawKey);
-      const optionsString = typeof rawOpts === 'string' ? rawOpts : JSON.stringify(parsedOpts.length > 0 ? parsedOpts : [pilihanA, pilihanB, pilihanC, pilihanD, pilihanE].filter(Boolean));
-      const bobotVal = Number(q.BOBOT !== undefined ? q.BOBOT : (q.Bobot !== undefined ? q.Bobot : (q.bobot || 5)));
-
-      return canonicalizeSheetRow('SOAL', {
-        DetailSoalID: qDetailId,
-        UjianID: q.UjianID || bId,
-        BankSoalID: bId,
-        MataPelajaran: q.MataPelajaran || q.MAPEL || pkgRecord.Mapel,
-        Kelas: q.Kelas || q.KELAS || pkgRecord.Kelas,
-        Jenjang: q.Jenjang || q.jenjang || pkgJenjang,
-        NomorSoal: qNum,
-        Pertanyaan: cleanPertanyaan,
-        LinkGambar: q.LinkGambar || q.gambar || q.GAMBAR_URL || '',
-        GambarIlustrasiUrl: q.GambarIlustrasiUrl || q.GAMBAR_URL || q.gambar || '',
-        TipeSoal: tipeSoalVal,
-        PilihanA: pilihanA,
-        PilihanB: pilihanB,
-        PilihanC: pilihanC,
-        PilihanD: pilihanD,
-        PilihanE: pilihanE,
-        KunciJawaban: keyString,
-        PembahasanRasional: q.pembahasan || q.PembahasanRasional || '',
-        Bobot: bobotVal,
-        CreatedAt: q.CreatedAt || new Date().toISOString(),
-        UpdatedAt: new Date().toISOString(),
-        SilabusID: pkgRecord.SilabusID || q.SilabusID || '',
-        KodeSubTugas: q.KodeSubTugas || q['kode Sub Tugas'] || q.kodeSubTugas || pkgRecord.KodeSubTugas || '',
-        TemaModul: q.TemaModul || q['tema Modul'] || q.temaModul || pkgRecord.TemaModul || '',
-        TopikSubTugas: q.TopikSubTugas || q['topik Sub Tugas'] || q.topikSubTugas || pkgRecord.TopikSubTugas || '',
-        OptionsJSON: optionsString,
-        Semester: q.Semester || q.semester || pkgRecord.Semester || 'Ganjil',
-        IsRequired: q.IsRequired !== undefined ? String(q.IsRequired).toUpperCase() : 'TRUE'
-      });
-    };
 
     if (action === 'DELETE_PACKAGE') {
       const rawTargetIds = Array.from(
@@ -4588,7 +4962,7 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
         const pkgJenjang = pkgRecord.Jenjang;
         allPkgRecords.push(pkgRecord);
 
-        const soalList = Array.isArray(p.soalList) ? p.soalList : [];
+        const soalList = (Array.isArray(p.soalList) ? p.soalList : []).filter((q: any) => Boolean(extractQuestionText(q)));
         for (let qIdx = 0; qIdx < soalList.length; qIdx++) {
           allQRecords.push(formatSoalRowForSheet(soalList[qIdx], bId, pkgRecord, pkgJenjang, qIdx));
         }
@@ -4702,7 +5076,8 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
     const bIdUpper = bId.toUpperCase();
     clearDeletedBankSoalTombstones([bId, bankPackage?.id]);
 
-    const soalList = Array.isArray(bankPackage?.soalList) ? bankPackage.soalList : [];
+    const rawSoalList = Array.isArray(bankPackage?.soalList) ? bankPackage.soalList : [];
+    const soalList = rawSoalList.filter((q: any) => Boolean(extractQuestionText(q)));
     const pkgJenjang = pkgRecord.Jenjang;
 
     const qRecords: any[] = [];
@@ -4824,6 +5199,512 @@ app.post("/api/cbt/save-bank-soal", async (req, res) => {
   } catch (error: any) {
     console.error("[CBT Save Bank Soal Error]:", error);
     res.status(500).json({ success: false, error: error.message || "Gagal menyimpan paket ke Google Sheets" });
+  }
+});
+
+// Idempotent repair endpoint: heals DetailSoalID-NaN, restores keys/options from BANK_SOAL.SoalJSON & JAWABAN,
+// runs Gemini batch completion for remaining missing keys/options (e.g. PG/PGK/BACATU-K4/K6), re-syncs SoalJSON & Supabase/Spreadsheet.
+app.post("/api/cbt/repair-soal-keys", async (req, res) => {
+  try {
+    const dryRun = Boolean(req.body?.dryRun);
+    const useAi = req.body?.useAi !== false;
+    const settings = readSettings();
+    const scriptUrl = normalizeProductionGasUrl(String(settings.scriptUrl || DEFAULT_SETTINGS.scriptUrl || "").trim());
+    const spreadsheetId = String(settings.spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "").trim();
+
+    const readAuthoritativeSheet = async (sheet: string) => {
+      if (shouldUseSupabasePrimarySync()) {
+        const sbRes = await readSheetFromSupabase(resolveCanonicalSheetName(sheet));
+        if (sbRes && Array.isArray(sbRes.rows) && sbRes.rows.length > 0) {
+          return sbRes.rows;
+        }
+      }
+      return await getFullSheetRows(sheet, spreadsheetId, scriptUrl, { strict: false });
+    };
+
+    const [rawBanks, rawSoals, rawJawaban] = await Promise.all([
+      readAuthoritativeSheet("BANK_SOAL"),
+      readAuthoritativeSheet("SOAL"),
+      readAuthoritativeSheet("JAWABAN").catch(() => [] as any[])
+    ]);
+
+    const stats: Record<string, any> = {
+      initialBanks: rawBanks.length,
+      initialSoalRows: rawSoals.length,
+      initialNanIds: rawSoals.filter((r: any) => /-nan$/i.test(String(r?.DetailSoalID || ""))).length,
+      initialEmptyQuestions: rawSoals.filter((r: any) => !extractQuestionText(r)).length,
+      initialEmptyKeys: rawSoals.filter((r: any) => !serializeQuestionKey(extractQuestionKey(r))).length,
+      expandedFromJson: 0,
+      removedNanOrEmpty: 0,
+      restoredFromJawaban: 0,
+      matchedFromPembahasan: 0,
+      repairedByAi: 0,
+      aiBatchesRun: 0,
+      aiErrors: [] as string[],
+      dryRun
+    };
+
+    // Index JAWABAN sheet by DetailSoalID & normalized BankSoalID+NomorSoal & Pertanyaan snippet
+    const jawabanByDetailId = new Map<string, string>();
+    const jawabanByBankNum = new Map<string, string>();
+    const jawabanByPrompt = new Map<string, string>();
+    for (const jr of rawJawaban) {
+      const k = serializeQuestionKey(extractQuestionKey(jr));
+      if (!k) continue;
+      const dId = pickNonEmptyString(jr.DetailSoalID, jr.SoalID, jr.SOAL_ID);
+      const bId = pickNonEmptyString(jr.BankSoalID, jr.UjianID);
+      const num = resolvePositiveQuestionNumber(jr, -1);
+      const qTxt = extractQuestionText(jr).toLowerCase().replace(/\s+/g, " ").slice(0, 90);
+      if (dId && !/-nan$/i.test(dId) && !jawabanByDetailId.has(dId.toUpperCase())) {
+        jawabanByDetailId.set(dId.toUpperCase(), k);
+      }
+      if (bId && num > 0) {
+        const bk = `${bId.toUpperCase()}#${num}`;
+        if (!jawabanByBankNum.has(bk)) jawabanByBankNum.set(bk, k);
+      }
+      if (qTxt.length > 15 && !jawabanByPrompt.has(qTxt)) {
+        jawabanByPrompt.set(qTxt, k);
+      }
+    }
+
+    // Group SOAL rows by BankSoalID
+    const soalsByBank = new Map<string, any[]>();
+    for (const sr of rawSoals) {
+      const bId = pickNonEmptyString(sr.BankSoalID, sr.UjianID);
+      if (!bId) continue;
+      const arr = soalsByBank.get(bId.toUpperCase()) || [];
+      arr.push(sr);
+      soalsByBank.set(bId.toUpperCase(), arr);
+    }
+
+    const bankMetaMap = new Map<string, any>();
+    const repairedItemsByBank = new Map<string, any[]>();
+    const seenBankIds = new Set<string>();
+
+    const normalizeSingleQuestionForBank = (q: any, bId: string, pkgMeta: any, idx: number) => {
+      const qNum = resolvePositiveQuestionNumber(q, idx);
+      const rawDetailId = pickNonEmptyString(q?.DetailSoalID, q?.SOAL_ID);
+      const cleanDetailId = rawDetailId && !/-nan$/i.test(rawDetailId) ? rawDetailId : `SOAL-${bId}-${qNum}`;
+      const { parsedOptions, opsiObj } = extractQuestionOptions(q);
+      const rawKey = extractQuestionKey(q);
+      const keyStr = serializeQuestionKey(rawKey);
+      const tipeRaw = extractQuestionType(q);
+      const canonType = normalizeCanonicalQuestionType(tipeRaw);
+      return {
+        ...q,
+        DetailSoalID: cleanDetailId,
+        SOAL_ID: cleanDetailId,
+        id: qNum,
+        NomorSoal: qNum,
+        BankSoalID: bId,
+        UjianID: pickNonEmptyString(q.UjianID, bId),
+        MataPelajaran: pickNonEmptyString(q.MataPelajaran, q.MAPEL, pkgMeta?.Mapel, pkgMeta?.mapel),
+        Kelas: pickNonEmptyString(q.Kelas, q.KELAS, pkgMeta?.Kelas, pkgMeta?.kelas),
+        Jenjang: pickNonEmptyString(q.Jenjang, q.jenjang, pkgMeta?.Jenjang, pkgMeta?.jenjang, "Paket C"),
+        Semester: pickNonEmptyString(q.Semester, q.semester, pkgMeta?.Semester, pkgMeta?.semester, "Ganjil"),
+        Pertanyaan: extractQuestionText(q),
+        pertanyaan: extractQuestionText(q),
+        PERTANYAAN: extractQuestionText(q),
+        TipeSoal: tipeRaw,
+        TIPE: canonType,
+        Options: parsedOptions,
+        options: parsedOptions,
+        OptionsJSON: JSON.stringify(parsedOptions),
+        opsi: opsiObj,
+        PilihanA: opsiObj.a,
+        PilihanB: opsiObj.b,
+        PilihanC: opsiObj.c,
+        PilihanD: opsiObj.d,
+        PilihanE: opsiObj.e,
+        CorrectAnswer: rawKey || "",
+        KunciJawaban: keyStr,
+        kunci: keyStr,
+        PembahasanRasional: pickNonEmptyString(q.PembahasanRasional, q.pembahasan, q.Pembahasan),
+        pembahasan: pickNonEmptyString(q.PembahasanRasional, q.pembahasan, q.Pembahasan),
+        Bobot: Number(q.Bobot ?? q.BOBOT ?? q.bobot ?? 5) || 5
+      };
+    };
+
+    for (const pkg of rawBanks) {
+      const bId = pickNonEmptyString(pkg.BankSoalID, pkg.id);
+      if (!bId || seenBankIds.has(bId.toUpperCase())) continue;
+      seenBankIds.add(bId.toUpperCase());
+      bankMetaMap.set(bId.toUpperCase(), pkg);
+
+      let jsonList: any[] = [];
+      if (typeof pkg.SoalJSON === "string" && pkg.SoalJSON.trim().startsWith("[")) {
+        try {
+          const parsed = JSON.parse(pkg.SoalJSON);
+          if (Array.isArray(parsed)) jsonList = parsed;
+        } catch {}
+      }
+      const pkgRows = soalsByBank.get(bId.toUpperCase()) || [];
+      const merged = mergeBankAndSheetQuestions(jsonList, pkgRows, bId);
+      if (merged.length > pkgRows.length) {
+        stats.expandedFromJson += (merged.length - pkgRows.length);
+      }
+      const normalizedList = merged.map((q, idx) => normalizeSingleQuestionForBank(q, bId, pkg, idx));
+      repairedItemsByBank.set(bId.toUpperCase(), normalizedList);
+    }
+
+    // Preserve orphan banks in SOAL if any aren't in BANK_SOAL
+    for (const [bIdUpper, pkgRows] of soalsByBank.entries()) {
+      if (repairedItemsByBank.has(bIdUpper)) continue;
+      const bId = pickNonEmptyString(pkgRows[0]?.BankSoalID, bIdUpper);
+      const merged = mergeBankAndSheetQuestions([], pkgRows, bId);
+      if (merged.length > 0) {
+        repairedItemsByBank.set(
+          bIdUpper,
+          merged.map((q, idx) => normalizeSingleQuestionForBank(q, bId, pkgRows[0], idx))
+        );
+      }
+    }
+
+    // Helper: normalize a PG key candidate (letter or option text) to exact option text if available
+    const resolveOptionTextMatch = (candidate: string, opsi: { a: string; b: string; c: string; d: string; e: string }, optsArr: any[]): string => {
+      const clean = String(candidate || "").trim();
+      if (!clean) return "";
+      const list = optsArr.filter((x) => typeof x === "string" && x.trim().length > 0) as string[];
+      const letterMap: Record<string, string> = {
+        a: opsi.a || list[0] || "",
+        b: opsi.b || list[1] || "",
+        c: opsi.c || list[2] || "",
+        d: opsi.d || list[3] || "",
+        e: opsi.e || list[4] || ""
+      };
+      if (/^[a-e]$/i.test(clean)) {
+        const mapped = letterMap[clean.toLowerCase()];
+        if (mapped) return mapped;
+      }
+      // Match prefix like "A. ..." or "a) ..."
+      const prefixMatch = clean.match(/^([a-e])[.)]\s*(.+)$/i);
+      if (prefixMatch) {
+        const mapped = letterMap[prefixMatch[1].toLowerCase()];
+        if (mapped) return mapped;
+      }
+      const exactOpt = list.find((o) => o.trim().toLowerCase() === clean.toLowerCase());
+      if (exactOpt) return exactOpt;
+      const fuzzyOpt = list.find((o) => {
+        const lo = o.trim().toLowerCase();
+        const lc = clean.toLowerCase();
+        return lo.length >= 4 && lc.length >= 4 && (lo.includes(lc) || lc.includes(lo));
+      });
+      return fuzzyOpt || clean;
+    };
+
+    // Recover keys from JAWABAN & deterministic Pembahasan matching
+    const aiTargets: Array<{ bankUpper: string; qIdx: number; item: any; needsOptions: boolean }> = [];
+
+    for (const [bankUpper, items] of repairedItemsByBank.entries()) {
+      items.forEach((item, qIdx) => {
+        const canonType = normalizeCanonicalQuestionType(item.TipeSoal);
+        let curKeyStr = serializeQuestionKey(extractQuestionKey(item));
+        const hasOptions = Array.isArray(item.Options) && item.Options.length > 0;
+        const needsOptions =
+          (!hasOptions && (canonType === "PG" || canonType === "PG_KOMPLEKS" || canonType === "BS" || canonType === "JODOH")) ||
+          (item.BankSoalID === "CBT-GEN-BACATU-K6");
+
+        // 1. Try JAWABAN sheet recovery
+        if (!curKeyStr) {
+          const jKey =
+            jawabanByDetailId.get(String(item.DetailSoalID || "").toUpperCase()) ||
+            jawabanByBankNum.get(`${bankUpper}#${item.NomorSoal}`) ||
+            jawabanByPrompt.get(String(item.Pertanyaan || "").toLowerCase().replace(/\s+/g, " ").slice(0, 90));
+          if (jKey) {
+            if (canonType === "PG") {
+              const resolved = resolveOptionTextMatch(jKey, item.opsi, item.Options);
+              const optPool = [item.opsi.a, item.opsi.b, item.opsi.c, item.opsi.d, item.opsi.e].filter(Boolean).map((x) => x.trim().toLowerCase());
+              if (resolved && (optPool.length === 0 || optPool.includes(resolved.trim().toLowerCase()))) {
+                curKeyStr = resolved;
+              }
+            } else {
+              curKeyStr = jKey;
+            }
+            if (curKeyStr) {
+              item.KunciJawaban = curKeyStr;
+              item.kunci = curKeyStr;
+              item.CorrectAnswer = curKeyStr;
+              stats.restoredFromJawaban++;
+            }
+          }
+        }
+
+        // 2. Try deterministic PembahasanRasional match for PG when unambiguous
+        if (!curKeyStr && canonType === "PG" && item.PembahasanRasional && item.Options.length >= 2) {
+          const pemb = String(item.PembahasanRasional);
+          const letterHint = pemb.match(/(?:jawaban(?:\s+yang)?\s+benar|kunci(?:\s+jawaban)?|pilihan\s+tepat)\s*(?:adalah|:)?\s*\(?([A-E])\)?(?:\b|[.)])/i);
+          if (letterHint) {
+            const matched = resolveOptionTextMatch(letterHint[1], item.opsi, item.Options);
+            if (matched) {
+              curKeyStr = matched;
+              item.KunciJawaban = curKeyStr;
+              item.kunci = curKeyStr;
+              item.CorrectAnswer = curKeyStr;
+              stats.matchedFromPembahasan++;
+            }
+          }
+          if (!curKeyStr) {
+            const pembLower = pemb.toLowerCase();
+            const matchingOpts = (item.Options as string[]).filter(
+              (o) => typeof o === "string" && o.trim().length >= 4 && pembLower.includes(o.trim().toLowerCase())
+            );
+            if (matchingOpts.length === 1) {
+              curKeyStr = matchingOpts[0].trim();
+              item.KunciJawaban = curKeyStr;
+              item.kunci = curKeyStr;
+              item.CorrectAnswer = curKeyStr;
+              stats.matchedFromPembahasan++;
+            }
+          }
+        }
+
+        if (!curKeyStr || needsOptions) {
+          aiTargets.push({ bankUpper, qIdx, item, needsOptions });
+        }
+      });
+    }
+
+    stats.aiTargetsCount = aiTargets.length;
+    const maxBatches = typeof req.body?.maxBatches === "number" ? Math.max(0, req.body.maxBatches) : 15;
+
+    // 3. Batch remaining questions needing keys/options via Gemini (gemini-3.1-flash-lite primary)
+    if (useAi && aiTargets.length > 0 && maxBatches > 0) {
+      const clientCandidates = getGeminiClientCandidates();
+      const batchSize = 25;
+      const allBatches: Array<typeof aiTargets> = [];
+      for (let i = 0; i < aiTargets.length; i += batchSize) {
+        allBatches.push(aiTargets.slice(i, i + batchSize));
+      }
+      const batches = allBatches.slice(0, maxBatches);
+      stats.remainingAiBatches = Math.max(0, allBatches.length - batches.length);
+
+      const processBatch = async (batch: typeof aiTargets, batchIdx: number) => {
+        if (clientCandidates.length === 0) return;
+        stats.aiBatchesRun++;
+        const payloadItems = batch.map((t) => ({
+          id: t.item.DetailSoalID,
+          no: t.item.NomorSoal,
+          mapel: t.item.MataPelajaran,
+          kelas: t.item.Kelas,
+          tipe: t.item.BankSoalID === "CBT-GEN-BACATU-K6" ? "AUTO_DETECT" : normalizeCanonicalQuestionType(t.item.TipeSoal),
+          needsOptions: t.needsOptions,
+          pertanyaan: t.item.Pertanyaan,
+          opsi: [t.item.PilihanA, t.item.PilihanB, t.item.PilihanC, t.item.PilihanD, t.item.PilihanE].filter(Boolean),
+          ...(t.needsOptions && Array.isArray(t.item.Options) && t.item.Options.length > 0 ? { optionsRaw: t.item.Options } : {}),
+          pembahasan: t.item.PembahasanRasional || ""
+        }));
+
+        const promptText = `Anda adalah validator Bank Soal CBT sekolah Indonesia. Lengkapi kunci jawaban dan/atau opsi jawaban yang masih kosong untuk daftar soal berikut.
+
+ATURAN WAJIB:
+1. Untuk tipe "PG": kembalikan \`kunci\` berupa SALAH SATU teks persis dari array \`opsi\` (jika \`opsi\` kosong / \`needsOptions: true\`, buat 4 opsi jawaban A-D yang masuk akal dan kembalikan teks persis salah satunya).
+2. Untuk tipe "PG_KOMPLEKS": kembalikan \`kunci\` sebagai JSON array berisi 2-3 teks persis dari array \`opsi\` (jika \`opsi\` kosong, buat 4-5 opsi dan pilih 2-3 yang benar).
+3. Untuk tipe "BS": kembalikan \`options: ["Benar", "Salah"]\` dan \`kunci\`: \`"Benar"\` atau \`"Salah"\` sesuai kebenaran pernyataan dalam \`pertanyaan\`.
+4. Untuk tipe "JODOH": jika \`needsOptions: true\`, buat 3-4 pasangan \`[{"q":"...","a":"..."}]\` di \`options\` sesuai instruksi \`pertanyaan\` & \`pembahasan\`, dan isi \`kunci\`: \`"Auto-Check"\`.
+5. Untuk tipe "Esai": isi \`options: []\`, isi \`kunci\` dengan pedoman jawaban singkat & jelas (2-3 kalimat).
+6. Untuk soal dengan \`tipe: "AUTO_DETECT"\` (paket BACATU K6), tentukan \`tipe\` yang tepat: no 1-15 "PG", no 16-21 "PG_KOMPLEKS", no 22-26 "BS", no 27-29 "JODOH", no 30 "Esai", lalu lengkapi \`options\`, \`kunci\`, dan \`pembahasan\` ringkas!
+7. JANGAN mengubah makna atau teks pertanyaan asli. Kembalikan JSON object valid dengan properti \`items\`: array objek \`{ "id": "...", "tipe": "...", "options": [...], "kunci": "..." or [...], "pembahasan": "..." }\`.
+
+DATA SOAL:
+${JSON.stringify(payloadItems)}`;
+
+        const candidateModels = pickAvailableCandidateModels(["gemini-3.1-flash-lite", ...DEFAULT_GEMINI_CANDIDATE_MODELS]);
+        let parsedResp: any = null;
+        for (const candClient of clientCandidates) {
+          for (const mdl of candidateModels) {
+            try {
+              const aiRes: any = await Promise.race([
+                candClient.client.models.generateContent({
+                  model: mdl,
+                  contents: [{ text: promptText }],
+                  config: {
+                    responseMimeType: "application/json",
+                    ...(mdl.startsWith("gemini-4-") ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {})
+                  }
+                }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error("AI timeout 25s")), 25000))
+              ]);
+              const cand = parseJsonObjectSafe(aiRes.text || "{}");
+              if (cand && Array.isArray(cand.items) && cand.items.length > 0) {
+                parsedResp = cand;
+                break;
+              }
+            } catch (err: any) {
+              const msg = String(err?.message || err || "");
+              if (isQuotaErrorMessage(msg)) markModelQuotaCooldown(mdl, msg);
+              else if (isBusyErrorMessage(msg)) markModelBusyCooldown(mdl, 30000);
+              stats.aiErrors.push(`batch-${batchIdx}(${mdl}): ${msg.slice(0, 80)}`);
+            }
+          }
+          if (parsedResp) break;
+        }
+
+        if (!parsedResp?.items) return;
+        const resultById = new Map<string, any>();
+        for (const r of parsedResp.items) {
+          if (r?.id) resultById.set(String(r.id).trim(), r);
+        }
+
+        for (const target of batch) {
+          const patch = resultById.get(String(target.item.DetailSoalID).trim());
+          if (!patch) continue;
+          const item = target.item;
+
+          if (target.needsOptions && Array.isArray(patch.options) && patch.options.length > 0) {
+            item.Options = patch.options;
+            item.options = patch.options;
+            item.OptionsJSON = JSON.stringify(patch.options);
+            if (typeof patch.options[0] === "string") {
+              item.PilihanA = String(patch.options[0] || "");
+              item.PilihanB = String(patch.options[1] || "");
+              item.PilihanC = String(patch.options[2] || "");
+              item.PilihanD = String(patch.options[3] || "");
+              item.PilihanE = String(patch.options[4] || "");
+              item.opsi = { a: item.PilihanA, b: item.PilihanB, c: item.PilihanC, d: item.PilihanD, e: item.PilihanE };
+            }
+          }
+
+          if (patch.tipe && (item.BankSoalID === "CBT-GEN-BACATU-K6" || !item.TipeSoal)) {
+            const nt = normalizeCanonicalQuestionType(patch.tipe);
+            item.TipeSoal = nt;
+            item.TIPE = nt;
+          }
+
+          if (!item.PembahasanRasional && typeof patch.pembahasan === "string" && patch.pembahasan.trim()) {
+            item.PembahasanRasional = patch.pembahasan.trim();
+            item.pembahasan = patch.pembahasan.trim();
+          }
+
+          const canonType = normalizeCanonicalQuestionType(item.TipeSoal);
+          if (patch.kunci !== undefined && patch.kunci !== null) {
+            if (canonType === "PG") {
+              const resolved = resolveOptionTextMatch(
+                Array.isArray(patch.kunci) ? String(patch.kunci[0] || "") : String(patch.kunci),
+                item.opsi,
+                item.Options
+              );
+              if (resolved) {
+                item.KunciJawaban = resolved;
+                item.kunci = resolved;
+                item.CorrectAnswer = resolved;
+                stats.repairedByAi++;
+              }
+            } else if (canonType === "PG_KOMPLEKS") {
+              const rawArr = Array.isArray(patch.kunci)
+                ? patch.kunci
+                : (typeof patch.kunci === "string" && patch.kunci.trim().startsWith("[")
+                  ? (() => { try { return JSON.parse(patch.kunci); } catch { return [patch.kunci]; } })()
+                  : String(patch.kunci).split(","));
+              const resolvedArr = (rawArr as any[])
+                .map((c) => resolveOptionTextMatch(String(c || ""), item.opsi, item.Options))
+                .filter(Boolean);
+              if (resolvedArr.length > 0) {
+                const jsonKey = JSON.stringify(resolvedArr);
+                item.KunciJawaban = jsonKey;
+                item.kunci = jsonKey;
+                item.CorrectAnswer = resolvedArr;
+                stats.repairedByAi++;
+              }
+            } else if (canonType === "JODOH") {
+              const kVal = String(patch.kunci || "Auto-Check").trim() || "Auto-Check";
+              item.KunciJawaban = kVal;
+              item.kunci = kVal;
+              item.CorrectAnswer = kVal;
+              stats.repairedByAi++;
+            } else {
+              const kStr = serializeQuestionKey(patch.kunci);
+              if (kStr) {
+                item.KunciJawaban = kStr;
+                item.kunci = kStr;
+                item.CorrectAnswer = kStr;
+                stats.repairedByAi++;
+              }
+            }
+          }
+        }
+      };
+
+      const concurrency = 5;
+      for (let i = 0; i < batches.length; i += concurrency) {
+        await Promise.all(batches.slice(i, i + concurrency).map((b, offset) => processBatch(b, i + offset)));
+      }
+    }
+
+    // Rebuild canonical SOAL & BANK_SOAL records
+    const finalSoalRows: any[] = [];
+    const finalBankRows: any[] = [];
+    const seenDetailIds = new Set<string>();
+
+    for (const pkg of rawBanks) {
+      const bId = pickNonEmptyString(pkg.BankSoalID, pkg.id);
+      if (!bId) continue;
+      const bUpper = bId.toUpperCase();
+      const repairedItems = repairedItemsByBank.get(bUpper) || [];
+      if (finalBankRows.some((b) => String(b.BankSoalID || "").toUpperCase() === bUpper)) continue;
+
+      const pkgRecord = formatBankPackageRecord({
+        ...pkg,
+        BankSoalID: bId,
+        soalList: repairedItems,
+        SoalJSON: JSON.stringify(repairedItems),
+        jumlahSoal: repairedItems.length
+      });
+      finalBankRows.push(pkgRecord);
+
+      const pkgJenjang = pkgRecord.Jenjang;
+      for (let qIdx = 0; qIdx < repairedItems.length; qIdx++) {
+        const row = formatSoalRowForSheet(repairedItems[qIdx], bId, pkgRecord, pkgJenjang, qIdx);
+        const dKey = String(row.DetailSoalID || "").toUpperCase();
+        if (!dKey || seenDetailIds.has(dKey)) continue;
+        seenDetailIds.add(dKey);
+        finalSoalRows.push(row);
+      }
+    }
+
+    // Append orphan bank soal rows if any
+    for (const [bUpper, items] of repairedItemsByBank.entries()) {
+      if (bankMetaMap.has(bUpper)) continue;
+      const bId = pickNonEmptyString(items[0]?.BankSoalID, bUpper);
+      const dummyPkg = { BankSoalID: bId, Mapel: items[0]?.MataPelajaran || "UMUM", Kelas: items[0]?.Kelas || "6", Jenjang: items[0]?.Jenjang || "Paket A" };
+      for (let qIdx = 0; qIdx < items.length; qIdx++) {
+        const row = formatSoalRowForSheet(items[qIdx], bId, dummyPkg, dummyPkg.Jenjang, qIdx);
+        const dKey = String(row.DetailSoalID || "").toUpperCase();
+        if (!dKey || seenDetailIds.has(dKey)) continue;
+        seenDetailIds.add(dKey);
+        finalSoalRows.push(row);
+      }
+    }
+
+    stats.finalBanks = finalBankRows.length;
+    stats.finalSoalRows = finalSoalRows.length;
+    stats.finalNanIds = finalSoalRows.filter((r) => /-nan$/i.test(String(r?.DetailSoalID || ""))).length;
+    stats.finalEmptyQuestions = finalSoalRows.filter((r) => !extractQuestionText(r)).length;
+    stats.finalEmptyKeys = finalSoalRows.filter((r) => !serializeQuestionKey(extractQuestionKey(r))).length;
+    stats.finalEmptyOptionsObjTypes = finalSoalRows.filter((r) => {
+      const ct = normalizeCanonicalQuestionType(r.TipeSoal);
+      if (ct === "Esai" || ct === "Isian") return false;
+      return extractQuestionOptions(r).parsedOptions.length === 0;
+    }).length;
+    stats.removedNanOrEmpty = Math.max(0, stats.initialNanIds - stats.finalNanIds);
+
+    if (!dryRun) {
+      await Promise.all([
+        mirrorRecordsToSupabase("BANK_SOAL", finalBankRows, { forceEvenIfStandby: true, replaceSheet: true }),
+        mirrorRecordsToSupabase("SOAL", finalSoalRows, { forceEvenIfStandby: true, replaceSheet: true })
+      ]);
+      recentSheetUpdates.set("BANK_SOAL", { rows: finalBankRows, timestamp: Date.now() });
+      recentSheetUpdates.set("SOAL", { rows: finalSoalRows, timestamp: Date.now() });
+      sheetDataCache.set(`${spreadsheetId}:BANK_SOAL`, { rows: finalBankRows, timestamp: Date.now() });
+      sheetDataCache.set(`${spreadsheetId}:SOAL`, { rows: finalSoalRows, timestamp: Date.now() });
+      bulkSyncCache = null;
+      enqueueGasSheetBackup("BANK_SOAL", spreadsheetId, scriptUrl, finalBankRows, true, 600);
+      enqueueGasSheetBackup("SOAL", spreadsheetId, scriptUrl, finalSoalRows, true, 1200);
+    }
+
+    return res.json({ success: true, stats });
+  } catch (err: any) {
+    console.error("[CBT Repair Soal Keys Error]:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Gagal memperbaiki data soal & kunci jawaban" });
   }
 });
 
@@ -5715,7 +6596,7 @@ async function getFullSheetRows(
     if (sbRes && (sbRes.rows.length > 0 || sbRes.emptyMarked)) {
       let rows = sbRes.rows;
       if (upper === 'SOAL') {
-        rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+        rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
       }
       if (!keepRawDates) {
         sheetDataCache.set(cacheKey, { rows, timestamp: Date.now() });
@@ -5756,7 +6637,7 @@ async function getFullSheetRows(
           if (!csvText.startsWith('<!DOCTYPE html>') && !csvText.startsWith('<html')) {
             let rows = parseCsvToObjects(csvText);
             if (upper === 'SOAL') {
-              rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+              rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
             }
             sheetDataCache.set(cacheKey, { rows, gid, timestamp: Date.now() });
             mirrorLazySeed(rows);
@@ -5790,7 +6671,7 @@ async function getFullSheetRows(
               rows = normalizeRawGasSheetRows(rows);
             }
             if (upper === 'SOAL') {
-              rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+              rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
             }
             if (!keepRawDates) {
               const recent = recentSheetUpdates.get(upper);
@@ -5832,7 +6713,7 @@ async function getFullSheetRows(
         if (!csvText.startsWith('<!DOCTYPE html>') && !csvText.startsWith('<html')) {
           let rows = parseCsvToObjects(csvText);
           if (upper === 'SOAL') {
-            rows = rows.filter((r: any) => r.Pertanyaan || r.Soal || r.pertanyaan || r.soal || r.BankSoalID);
+            rows = rows.filter((r: any) => Boolean(extractQuestionText(r)));
           }
           const recent = recentSheetUpdates.get(upper);
           if (recent && recent.rows && recent.rows.length > 0 && recent.rows.length <= 5 && rows.length > 10 && upper !== 'BANK_SOAL' && upper !== 'SOAL') {
@@ -6111,11 +6992,9 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
       if (!resMirror.mirrored) {
         throw new Error(resMirror.error || `Gagal menambah baris ke Supabase untuk sheet ${upper}.`);
       }
-      const prevRows = sheetDataCache.get(`${spreadsheetId}:${upper}`)?.rows || recentSheetUpdates.get(upper)?.rows || [];
+      const prevRows = sheetDataCache.get(`${spreadsheetId}:${upper}`)?.rows || recentSheetUpdates.get(upper)?.rows || supabaseSheetSnapshotMap.get(upper)?.rows || [];
       const nextRows = [...prevRows, safeRow];
-      recentSheetUpdates.set(upper, { rows: nextRows, timestamp: Date.now() });
-      sheetDataCache.set(`${spreadsheetId}:${upper}`, { rows: nextRows, timestamp: Date.now() });
-      bulkSyncCache = null;
+      patchInMemorySheetCaches(spreadsheetId, canonical, nextRows);
 
       enqueueGasProxyBackup(scriptUrl, {
         action: "APPEND_ROW",
@@ -6133,15 +7012,14 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
       if (!updRes.updated) {
         throw new Error(`Gagal memperbarui baris ${idValue} di Supabase sheet ${upper}.`);
       }
-      const refreshed = await readSheetFromSupabase(canonical);
-      if (refreshed) {
-        recentSheetUpdates.set(upper, { rows: refreshed.rows, timestamp: Date.now() });
-        sheetDataCache.set(`${spreadsheetId}:${upper}`, { rows: refreshed.rows, timestamp: Date.now() });
+      if (Array.isArray(updRes.nextRows)) {
+        patchInMemorySheetCaches(spreadsheetId, canonical, updRes.nextRows);
       } else {
         recentSheetUpdates.delete(upper);
         sheetDataCache.delete(`${spreadsheetId}:${upper}`);
+        supabaseSheetSnapshotMap.delete(upper);
+        bulkSyncCache = null;
       }
-      bulkSyncCache = null;
 
       enqueueGasProxyBackup(scriptUrl, {
         action: "UPDATE",
@@ -6167,9 +7045,7 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
       if (!resMirror.mirrored) {
         throw new Error(resMirror.error || `Gagal sinkronisasi sheet ${upper} ke Supabase.`);
       }
-      recentSheetUpdates.set(upper, { rows: safeRows, timestamp: Date.now() });
-      sheetDataCache.set(`${spreadsheetId}:${upper}`, { rows: safeRows, timestamp: Date.now() });
-      bulkSyncCache = null;
+      patchInMemorySheetCaches(spreadsheetId, canonical, safeRows);
 
       enqueueGasSheetBackup(upper, spreadsheetId, scriptUrl, safeRows, forceTruncate, 600);
     },
@@ -6177,9 +7053,7 @@ function createSupabasePrimaryGateway(spreadsheetId: string, scriptUrl: string):
       const upper = sheetName.trim().toUpperCase();
       const canonical = resolveCanonicalSheetName(sheetName);
       const delRes = await deleteRecordInSupabase(canonical, idKey, idValue);
-      recentSheetUpdates.set(upper, { rows: delRes.remainingRows, timestamp: Date.now() });
-      sheetDataCache.set(`${spreadsheetId}:${upper}`, { rows: delRes.remainingRows, timestamp: Date.now() });
-      bulkSyncCache = null;
+      patchInMemorySheetCaches(spreadsheetId, canonical, delRes.remainingRows);
 
       enqueueGasProxyBackup(scriptUrl, {
         action: "DELETE",
@@ -9493,6 +10367,13 @@ app.get("/api/sync-sheets", async (req, res) => {
                   }
                   const fallback = mergeWithRecentUpdates(upperName, []);
                   sheetDataCache.set(`${spreadsheetId}:${upperName}`, { rows: [], timestamp: Date.now() });
+                  supabaseEmptySheetCache.set(upperName, Date.now());
+                  if (shouldUseSupabasePrimarySync() && !supabaseMirrorState.bootstrappingSheets.has(upperName)) {
+                    supabaseMirrorState.bootstrappingSheets.add(upperName);
+                    mirrorRecordsToSupabase(canonical, [], { forceEvenIfStandby: true, replaceSheet: true })
+                      .catch(() => {})
+                      .finally(() => supabaseMirrorState.bootstrappingSheets.delete(upperName));
+                  }
                   sheetMap[canonical] = fallback;
                   if (canonical !== upperName) sheetMap[upperName] = fallback;
                 })
@@ -9570,26 +10451,46 @@ app.get("/api/sync-all-sheets", async (req, res) => {
           const liteData = bulkSyncCache.isLite ? bulkSyncCache.sheetMap : bulkSyncCache.liteSheetMap;
           const liteCount = bulkSyncCache.isLite ? bulkSyncCache.sheetCount : (bulkSyncCache.liteSheetCount ?? bulkSyncCache.sheetCount);
           const liteRows = bulkSyncCache.isLite ? bulkSyncCache.totalRows : (bulkSyncCache.liteTotalRows ?? bulkSyncCache.totalRows);
-          const liteGzip = bulkSyncCache.isLite ? bulkSyncCache.gzipBuffer : bulkSyncCache.liteGzipBuffer;
+          let liteGzip = bulkSyncCache.isLite ? bulkSyncCache.gzipBuffer : bulkSyncCache.liteGzipBuffer;
           if (liteData) {
-            return sendJsonMaybePreGzipped(req, res, {
+            const respObj = {
               success: true,
               status: "success",
               data: liteData,
               sheetCount: liteCount,
               totalRows: liteRows,
               source: forceRefresh ? "server-ram-cache-coalesced" : "server-ram-cache-instant"
-            }, liteGzip);
+            };
+            if (!liteGzip) {
+              liteGzip = await new Promise<Buffer | undefined>((resolveGzip) => {
+                zlib.gzip(Buffer.from(JSON.stringify(respObj), "utf8"), { level: 6 }, (err, buf) => {
+                  resolveGzip(err ? undefined : buf);
+                });
+              });
+              if (liteGzip && bulkSyncCache) {
+                if (bulkSyncCache.isLite) bulkSyncCache.gzipBuffer = liteGzip;
+                else bulkSyncCache.liteGzipBuffer = liteGzip;
+              }
+            }
+            return sendJsonMaybePreGzipped(req, res, respObj, liteGzip);
           }
         } else if (!bulkSyncCache.isLite) {
-          return sendJsonMaybePreGzipped(req, res, {
+          const respObj = {
             success: true,
             status: "success",
             data: bulkSyncCache.sheetMap,
             sheetCount: bulkSyncCache.sheetCount,
             totalRows: bulkSyncCache.totalRows,
             source: forceRefresh ? "server-ram-cache-coalesced" : "server-ram-cache-instant"
-          }, bulkSyncCache.gzipBuffer);
+          };
+          if (!bulkSyncCache.gzipBuffer) {
+            bulkSyncCache.gzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+              zlib.gzip(Buffer.from(JSON.stringify(respObj), "utf8"), { level: 6 }, (err, buf) => {
+                resolveGzip(err ? undefined : buf);
+              });
+            });
+          }
+          return sendJsonMaybePreGzipped(req, res, respObj, bulkSyncCache.gzipBuffer);
         }
       }
     }
@@ -9641,7 +10542,8 @@ app.get("/api/sync-all-sheets", async (req, res) => {
                 isLite: true,
                 gzipBuffer
               };
-              if (!bulkSyncCache || bulkSyncCache.isLite) {
+              const cacheExpiredOrLite = !bulkSyncCache || bulkSyncCache.isLite || (now - bulkSyncCache.timestamp >= 60000);
+              if (cacheExpiredOrLite) {
                 bulkSyncCache = resultObj;
               }
               return resultObj;
@@ -14588,6 +15490,47 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    setTimeout(() => {
+      if (!shouldUseSupabasePrimarySync()) return;
+      const ssId = readSettings().spreadsheetId || DEFAULT_SETTINGS.spreadsheetId || "1GM1G3objUiH7gLrW__DPsv4IL7YZTIMPWWxRnMWDnro";
+      readAllSheetsFromSupabase({ excludeSheets: Array.from(LITE_EXCLUDED_SHEETS) })
+        .then(async (allSb) => {
+          if (!allSb || allSb.totalRows === 0) return;
+          const now = Date.now();
+          for (const [sKey, sRows] of Object.entries(allSb.sheetMap)) {
+            const up = sKey.toUpperCase();
+            if (sKey === up || sKey === resolveCanonicalSheetName(sKey)) {
+              sheetDataCache.set(`${ssId}:${up}`, { rows: sRows, timestamp: now });
+            }
+          }
+          const payloadForGzip = {
+            success: true,
+            status: "success",
+            data: allSb.sheetMap,
+            sheetCount: allSb.sheetCount,
+            totalRows: allSb.totalRows,
+            source: `supabase-primary-${allSb.via}-lite`
+          };
+          const gzipBuffer = await new Promise<Buffer | undefined>((resolveGzip) => {
+            zlib.gzip(Buffer.from(JSON.stringify(payloadForGzip), "utf8"), { level: 6 }, (err, buf) => {
+              resolveGzip(err ? undefined : buf);
+            });
+          });
+          if (!bulkSyncCache) {
+            bulkSyncCache = {
+              spreadsheetId: ssId,
+              sheetMap: allSb.sheetMap,
+              sheetCount: allSb.sheetCount,
+              totalRows: allSb.totalRows,
+              timestamp: now,
+              source: `supabase-primary-${allSb.via}-lite`,
+              isLite: true,
+              gzipBuffer
+            };
+          }
+        })
+        .catch(() => {});
+    }, 300);
   });
 
   // Prevent reverse-proxy / pre-warm keep-alive connection resets

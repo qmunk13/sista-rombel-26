@@ -303,12 +303,14 @@ const SHEET_FIELD_ALIASES: Record<string, Record<string, string[]>> = {
     BankSoalID: ["BankSoalID", "bankSoalId", "MAPEL_ID", "mapelId"],
     MataPelajaran: ["MataPelajaran", "mataPelajaran", "MAPEL", "Mapel", "mapel"],
     Kelas: ["Kelas", "KELAS", "kelas"],
-    NomorSoal: ["NomorSoal", "nomorSoal", "nomor", "Nomor", "sub Ke", "subKe", "id"],
-    Pertanyaan: ["Pertanyaan", "PERTANYAAN", "pertanyaan", "Soal", "soal"],
+    NomorSoal: ["NomorSoal", "nomorSoal", "nomor", "Nomor", "sub Ke", "subKe"],
+    Pertanyaan: ["Pertanyaan", "PERTANYAAN", "pertanyaan", "Soal", "soal", "Content", "content"],
     GambarIlustrasiUrl: ["GambarIlustrasiUrl", "gambarIlustrasiUrl", "GAMBAR_URL", "gambarUrl", "ImageUrl"],
     LinkGambar: ["LinkGambar", "linkGambar", "gambar", "Gambar", "GAMBAR_URL"],
-    TipeSoal: ["TipeSoal", "tipeSoal", "TIPE", "tipe"],
-    KunciJawaban: ["KunciJawaban", "kunciJawaban", "CorrectAnswer", "correctAnswer", "kunci", "Kunci"],
+    TipeSoal: ["TipeSoal", "tipeSoal", "TIPE", "tipe", "Tipe", "Type", "type"],
+    KunciJawaban: ["KunciJawaban", "kunciJawaban", "CorrectAnswer", "correctAnswer", "kunci", "Kunci", "KUNCI", "JawabanBenar", "jawabanBenar"],
+    ContohJawaban: ["ContohJawaban", "contohJawaban", "contohJawabanIdeal", "ContohJawabanIdeal"],
+    Rubrik: ["Rubrik", "rubrik", "rubrikPenilaian", "RubrikPenilaian"],
     PembahasanRasional: ["PembahasanRasional", "pembahasanRasional", "pembahasan", "Pembahasan"],
     Bobot: ["Bobot", "BOBOT", "bobot"],
     OptionsJSON: ["OptionsJSON", "optionsJson", "Options", "options"],
@@ -574,6 +576,19 @@ export function canonicalizeSheetRow<T extends Record<string, any>>(sheetName: s
       result.Nilai = result.NilaiAkhir;
     } else if (!isNonEmptyValue(result.NilaiAkhir) && isNonEmptyValue(result.Nilai)) {
       result.NilaiAkhir = result.Nilai;
+    }
+  }
+
+  // Special consistency for SOAL: never lose KunciJawaban when ContohJawaban is present, or OptionsJSON when PilihanA..E exist
+  if (resolvedSchemaKey === "SOAL") {
+    if (!isNonEmptyValue(result.KunciJawaban) && isNonEmptyValue(result.ContohJawaban)) {
+      result.KunciJawaban = result.ContohJawaban;
+    }
+    const opts = [result.PilihanA, result.PilihanB, result.PilihanC, result.PilihanD, result.PilihanE]
+      .filter((x) => isNonEmptyValue(x))
+      .map((x) => String(x).trim());
+    if ((!isNonEmptyValue(result.OptionsJSON) || String(result.OptionsJSON).trim() === "[]") && opts.length > 0) {
+      result.OptionsJSON = JSON.stringify(opts);
     }
   }
 

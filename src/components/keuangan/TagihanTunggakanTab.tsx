@@ -1649,7 +1649,7 @@ export default function TagihanTunggakanTab({ onPrintInvoice, onRefreshAll }: Ta
     try {
       let remoteTagihan: any[] = [];
       const fastRes = await pullSpecificSheetFromGas('TAGIHAN', gasUrl);
-      if (fastRes.success && Array.isArray(fastRes.data) && fastRes.data.length > 0) {
+      if (fastRes.success && Array.isArray(fastRes.data)) {
         remoteTagihan = fastRes.data;
       } else {
         const res = await pullAllSheetsFromGas(gasUrl);

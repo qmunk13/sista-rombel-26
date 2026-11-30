@@ -27,6 +27,14 @@ import { buildUnifiedBerkasSiswaRowsFromStudents } from '../lib/berkasRules';
 import { extractAnnualYearStatuses } from '../services/kenaikanKelasService';
 import { generateKenaikanKelasFromStudents } from '../services/kenaikanKelasService';
 import { canonicalizeSheetRows } from '../lib/sheetCanonicalizer';
+import {
+  extractQuestionKey,
+  extractQuestionOptions,
+  extractQuestionText,
+  extractQuestionType,
+  resolvePositiveQuestionNumber,
+  serializeQuestionKey
+} from '../utils/cbtQuestionUtils';
 
 export interface SyncPayloadResult {
   totalTables: number;
@@ -1128,14 +1136,67 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
     UpdatedAt: u.UpdatedAt
   }));
 
-  // SOAL (Ekstraksi butir soal murni non-dummy dari Bank Soal atau tabel soal tersendiri)
+  // SOAL (Ekstraksi & penggabungan butir soal murni non-dummy dari Bank Soal dan tabel soal)
   const rawSoal = (db.get('cbt_exam_questions') as any[]) || (db.get('soal') as any[]) || [];
   const soalMap = new Map<string, any>();
 
-  // 1. Ambil dari butir soal bank_soal (hanya butir soal asli non-dummy)
+  // Kelompokkan rawSoal per BankSoalID terlebih dahulu agar dapat melengkapi SoalJSON yang parsial
+  const rawSoalByBank = new Map<string, any[]>();
+  if (Array.isArray(rawSoal) && rawSoal.length > 0) {
+    rawSoal.forEach((s: any) => {
+      if (!s || isDummyQuestion(s)) return;
+      const bId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || '').trim();
+      if (!bId) return;
+      if (!rawSoalByBank.has(bId)) rawSoalByBank.set(bId, []);
+      rawSoalByBank.get(bId)!.push(s);
+    });
+  }
+
+  const pushQuestionToMap = (s: any, bankId: string, bIdxOrQIdx: number, bankMeta?: any) => {
+    const qText = extractQuestionText(s);
+    if (!qText) return;
+    const nomor = resolvePositiveQuestionNumber(s, bIdxOrQIdx);
+    const dedupeKey = `${bankId}-${nomor}`;
+    const rawDetail = String(s.DetailSoalID || s.SOAL_ID || '').trim();
+    const canonicalId = rawDetail && !/-nan$/i.test(rawDetail) && rawDetail.startsWith('SOAL-') ? rawDetail : `SOAL-${bankId}-${nomor}`;
+
+    const existing = soalMap.get(dedupeKey);
+    const { parsedOptions, opsiObj } = extractQuestionOptions(s);
+    const keyStr = serializeQuestionKey(extractQuestionKey(s)) || existing?.KunciJawaban || '';
+    const mapelName = bankMeta?.mapel || bankMeta?.Mapel || s.MataPelajaran || s['Mata Pelajaran'] || s.mataPelajaran || s.Mapel || s.mapel || existing?.MataPelajaran || 'Mata Pelajaran';
+    const kelasName = String(bankMeta?.kelas || bankMeta?.Kelas || s.Kelas || s.kelas || existing?.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
+    const jenjangName = bankMeta?.jenjang || bankMeta?.Jenjang || s.Jenjang || s.jenjang || existing?.Jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
+    const tipeStr = extractQuestionType(s) || existing?.TipeSoal || 'Pilihan Ganda';
+    const optsJson = parsedOptions.length > 0 ? JSON.stringify(parsedOptions) : (existing?.OptionsJSON || '[]');
+
+    soalMap.set(dedupeKey, {
+      DetailSoalID: canonicalId,
+      UjianID: bankMeta?.ujianId || s.UjianID || s.ujianId || existing?.UjianID || bankId,
+      BankSoalID: bankId,
+      MataPelajaran: mapelName,
+      Kelas: kelasName,
+      Jenjang: jenjangName,
+      NomorSoal: nomor,
+      Pertanyaan: existing?.Pertanyaan && existing.Pertanyaan.length > qText.length ? existing.Pertanyaan : qText,
+      TipeSoal: tipeStr === 'Pilihan Ganda' && existing?.TipeSoal && existing.TipeSoal !== 'Pilihan Ganda' ? existing.TipeSoal : tipeStr,
+      PilihanA: opsiObj.a || existing?.PilihanA || '',
+      PilihanB: opsiObj.b || existing?.PilihanB || '',
+      PilihanC: opsiObj.c || existing?.PilihanC || '',
+      PilihanD: opsiObj.d || existing?.PilihanD || '',
+      PilihanE: opsiObj.e || existing?.PilihanE || '',
+      OptionsJSON: optsJson,
+      KunciJawaban: keyStr,
+      PembahasanRasional: s.pembahasan || s.Pembahasan || s.PembahasanRasional || existing?.PembahasanRasional || '',
+      ContohJawaban: s.contohJawabanIdeal || s.ContohJawaban || existing?.ContohJawaban || '',
+      Bobot: Number(s.bobot || s.Bobot || s.BOBOT || existing?.Bobot || 5),
+      CreatedAt: bankMeta?.updatedAt || s.CreatedAt || s.createdAt || existing?.CreatedAt || new Date().toISOString()
+    });
+  };
+
+  // 1. Ambil dari butir soal bank_soal + gabungkan dengan butir dari rawSoal jika BankSoal.SoalJSON parsial
   if (Array.isArray(bankSoalList) && bankSoalList.length > 0) {
     bankSoalList.forEach((bnk: any, bIdx: number) => {
-      const bankId = bnk.id || bnk.BankSoalID || `BNK-${bIdx + 1}`;
+      const bankId = String(bnk.id || bnk.BankSoalID || `BNK-${bIdx + 1}`).trim();
       let soalList: any[] = [];
 
       if (Array.isArray(bnk.soalList) && bnk.soalList.length > 0) {
@@ -1148,87 +1209,24 @@ export function getAllAppDataForSync(storeStudents: any[] = [], storeTeachers: a
         }
       }
 
-      // Buang soal dummy
-      soalList = soalList.filter(s => !isDummyQuestion(s));
-
-      soalList.forEach((s: any, sIdx: number) => {
-        const nomor = Number(s.id || s.NomorSoal || s.nomor || sIdx + 1);
-        const dedupeKey = `${bankId}-${nomor}`;
-        const canonicalId = `SOAL-${bankId}-${nomor}`;
-
-        const mapelName = bnk.mapel || bnk.Mapel || s.mapel || s.Mapel || 'Mata Pelajaran';
-        const kelasName = String(bnk.kelas || bnk.Kelas || s.kelas || s.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
-        const jenjangName = bnk.jenjang || bnk.Jenjang || s.jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
-
-        soalMap.set(dedupeKey, {
-          DetailSoalID: canonicalId,
-          UjianID: bnk.ujianId || bankId,
-          BankSoalID: bankId,
-          MataPelajaran: mapelName,
-          Kelas: kelasName,
-          Jenjang: jenjangName,
-          NomorSoal: nomor,
-          Pertanyaan: s.pertanyaan || s.Pertanyaan || s.soal || '-',
-          TipeSoal: s.tipe || s.TipeSoal || 'Pilihan Ganda',
-          PilihanA: s.opsi?.a || s.a || s.opsiA || s.pilihanA || s.PilihanA || '',
-          PilihanB: s.opsi?.b || s.b || s.opsiB || s.pilihanB || s.PilihanB || '',
-          PilihanC: s.opsi?.c || s.c || s.opsiC || s.pilihanC || s.PilihanC || '',
-          PilihanD: s.opsi?.d || s.d || s.opsiD || s.pilihanD || s.PilihanD || '',
-          PilihanE: s.opsi?.e || s.e || s.opsiE || s.pilihanE || s.PilihanE || '',
-          KunciJawaban: String(s.kunci || s.kunciJawaban || s.KunciJawaban || 'a').toLowerCase(),
-          PembahasanRasional: s.pembahasan || s.Pembahasan || s.PembahasanRasional || '',
-          Bobot: Number(s.bobot || s.Bobot || 5),
-          CreatedAt: bnk.updatedAt || new Date().toISOString()
-        });
-      });
+      soalList = (soalList || []).filter(s => !isDummyQuestion(s));
+      const matchingRaw = rawSoalByBank.get(bankId) || [];
+      matchingRaw.forEach((s: any, sIdx: number) => pushQuestionToMap(s, bankId, sIdx, bnk));
+      soalList.forEach((s: any, sIdx: number) => pushQuestionToMap(s, bankId, sIdx, bnk));
     });
   }
 
-  // 2. Gabungkan dengan rawSoal non-dummy HANYA untuk soal mandiri yang paket bank-nya belum terdaftar
-  // (Jika bankId sudah terdaftar di bankSoalList, maka bankSoalList adalah otoritas tunggal untuk butir soal paket tersebut)
+  // 2. Tambahkan soal mandiri untuk bank yang belum terdaftar di bankSoalList
   const knownBankIds = new Set(
     (bankSoalList || []).map((bnk: any) => String(bnk.id || bnk.BankSoalID || '').trim()).filter(Boolean)
   );
 
   if (Array.isArray(rawSoal) && rawSoal.length > 0) {
     rawSoal.forEach((s: any, idx: number) => {
-      if (isDummyQuestion(s)) return;
+      if (!s || isDummyQuestion(s)) return;
       const bankId = String(s.BankSoalID || s.bankSoalId || s.UjianID || s.ujianId || `BNK-${idx + 1}`).trim();
-      
-      // Proteksi krusial: Jika paket bank soal sudah ada di bankSoalList, jangan pulihkan kembali butir soal yang telah dihapus
-      if (knownBankIds.has(bankId)) {
-        return;
-      }
-
-      const nomor = Number(s.NomorSoal || s.nomor || s.id || idx + 1);
-      const dedupeKey = `${bankId}-${nomor}`;
-      const canonicalId = `SOAL-${bankId}-${nomor}`;
-
-      const existing = soalMap.get(dedupeKey);
-      const mapelName = s.MataPelajaran || s['Mata Pelajaran'] || s.mataPelajaran || s.Mapel || s.mapel || existing?.MataPelajaran || 'Mata Pelajaran';
-      const kelasName = String(s.Kelas || s.kelas || existing?.Kelas || '4').replace(/[A-Za-z]/g, '').trim() || '4';
-      const jenjangName = s.Jenjang || s.jenjang || existing?.Jenjang || (Number(kelasName) <= 6 ? 'Paket A' : Number(kelasName) <= 9 ? 'Paket B' : 'Paket C');
-
-      soalMap.set(dedupeKey, {
-        DetailSoalID: canonicalId,
-        UjianID: s.UjianID || s.ujianId || existing?.UjianID || bankId,
-        BankSoalID: bankId,
-        MataPelajaran: mapelName,
-        Kelas: kelasName,
-        Jenjang: jenjangName,
-        NomorSoal: nomor,
-        Pertanyaan: s.Pertanyaan || s.pertanyaan || s.soal || existing?.Pertanyaan || '-',
-        TipeSoal: s.TipeSoal || s.tipe || existing?.TipeSoal || 'Pilihan Ganda',
-        PilihanA: s.PilihanA || s.opsiA || s.opsi?.a || s.a || existing?.PilihanA || '',
-        PilihanB: s.PilihanB || s.opsiB || s.opsi?.b || s.b || existing?.PilihanB || '',
-        PilihanC: s.PilihanC || s.opsiC || s.opsi?.c || s.c || existing?.PilihanC || '',
-        PilihanD: s.PilihanD || s.opsiD || s.opsi?.d || s.d || existing?.PilihanD || '',
-        PilihanE: s.PilihanE || s.opsiE || s.opsi?.e || s.e || existing?.PilihanE || '',
-        KunciJawaban: String(s.KunciJawaban || s.kunci || s.kunciJawaban || existing?.KunciJawaban || 'a').toLowerCase(),
-        PembahasanRasional: s.PembahasanRasional || s.Pembahasan || s.pembahasan || existing?.PembahasanRasional || '',
-        Bobot: Number(s.Bobot || s.bobot || existing?.Bobot || 5),
-        CreatedAt: s.CreatedAt || s.createdAt || new Date().toISOString()
-      });
+      if (knownBankIds.has(bankId)) return;
+      pushQuestionToMap(s, bankId, idx);
     });
   }
 

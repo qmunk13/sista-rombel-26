@@ -252,56 +252,47 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
     };
 
     const savedRaporRows = db.get('berkas_rapor') as any[];
-    if (!Array.isArray(savedRaporRows) || savedRaporRows.length === 0) {
-      fetch(`/api/sheet-data/BERKAS_RAPOR?${buildSheetParams()}`)
-        .then(r => (r.ok ? r.json() : null))
-        .then(json => {
-          if (Array.isArray(json?.data) && json.data.length > 0) {
-            db.set('berkas_rapor', json.data, { skipPush: true });
-            setDataRefreshTrigger(prev => prev + 1);
-          }
-        })
-        .catch(() => {});
-    }
+    const needRapor = !Array.isArray(savedRaporRows) || savedRaporRows.length === 0;
 
-    // Pastikan HASIL_UJIAN dan LOG_UJIAN ditarik SEGAR (?force=true) saat portal siswa dibuka agar status ujian selesai selalu akurat lintas perangkat & reload
     if (!hasPulledCbtResultsOnMountRef.current) {
       hasPulledCbtResultsOnMountRef.current = true;
-      const baseQs = buildSheetParams();
-      const freshQs = baseQs ? `${baseQs}&force=true` : 'force=true';
+      const mountSheets = ['HASIL_UJIAN', 'LOG_UJIAN', 'PENGUMPULAN_TUGAS'];
+      if (needRapor) mountSheets.push('BERKAS_RAPOR');
+      const params = new URLSearchParams({ sheets: mountSheets.join(',') });
+      if (spreadsheetId) params.set('spreadsheetId', spreadsheetId);
+      if (scriptUrl) params.set('scriptUrl', scriptUrl);
 
-      fetch(`/api/sheet-data/HASIL_UJIAN?${freshQs}`)
+      fetch(`/api/sync-sheets?${params.toString()}`)
         .then(r => (r.ok ? r.json() : null))
         .then(json => {
-          if (Array.isArray(json?.data)) {
-            const merged = mergeRemoteWithLocalCbtResults(json.data);
+          const map = json?.data;
+          if (!map || typeof map !== 'object') return;
+          let changed = false;
+
+          if (needRapor && Array.isArray(map.BERKAS_RAPOR) && map.BERKAS_RAPOR.length > 0) {
+            db.set('berkas_rapor', map.BERKAS_RAPOR, { skipPush: true });
+            changed = true;
+          }
+          if (Array.isArray(map.HASIL_UJIAN)) {
+            const merged = mergeRemoteWithLocalCbtResults(map.HASIL_UJIAN);
             db.set('cbt_results', merged, { skipPush: true });
             db.set('cbt_exam_results', merged, { skipPush: true });
             db.set('hasil_ujian', merged, { skipPush: true });
-            setDataRefreshTrigger(prev => prev + 1);
+            changed = true;
           }
-        })
-        .catch(() => {});
-
-      fetch(`/api/sheet-data/LOG_UJIAN?${freshQs}`)
-        .then(r => (r.ok ? r.json() : null))
-        .then(json => {
-          if (Array.isArray(json?.data) && json.data.length > 0) {
-            db.set('exam_logs', json.data, { skipPush: true });
-            db.set('cbt_proktor_logs', json.data, { skipPush: true });
-            setDataRefreshTrigger(prev => prev + 1);
+          if (Array.isArray(map.LOG_UJIAN) && map.LOG_UJIAN.length > 0) {
+            db.set('exam_logs', map.LOG_UJIAN, { skipPush: true });
+            db.set('cbt_proktor_logs', map.LOG_UJIAN, { skipPush: true });
+            changed = true;
           }
-        })
-        .catch(() => {});
-
-      fetch(`/api/sheet-data/PENGUMPULAN_TUGAS?${freshQs}`)
-        .then(r => (r.ok ? r.json() : null))
-        .then(json => {
-          if (Array.isArray(json?.data)) {
-            const mergedSubs = mergeRemoteWithLocalPenugasanResults(json.data);
+          if (Array.isArray(map.PENGUMPULAN_TUGAS)) {
+            const mergedSubs = mergeRemoteWithLocalPenugasanResults(map.PENGUMPULAN_TUGAS);
             db.set('PENGUMPULAN_TUGAS', mergedSubs, { skipPush: true });
             db.set('hasil_tugas_kbm', mergedSubs, { skipPush: true });
             db.set('assignment_submissions', mergedSubs, { skipPush: true });
+            changed = true;
+          }
+          if (changed) {
             setDataRefreshTrigger(prev => prev + 1);
           }
         })
@@ -329,46 +320,48 @@ export default function PortalSiswa({ studentOverrideId, isLockedStudent, onLogo
   useEffect(() => {
     if (activeTab !== 'cbt-ujian') return;
     const now = Date.now();
-    if (now - lastCbtTabPullRef.current < 8000) return;
+    if (now - lastCbtTabPullRef.current < 15000) return;
     lastCbtTabPullRef.current = now;
 
     const spreadsheetId = settings?.spreadsheetId || DEFAULT_APP_CONFIG.spreadsheetId;
     const scriptUrl = (settings?.scriptUrl || (settings as any)?.gasUrl || DEFAULT_APP_CONFIG.scriptUrl || '').trim();
-    const params = new URLSearchParams({ force: 'true' });
+    const params = new URLSearchParams({ sheets: 'HASIL_UJIAN,LOG_UJIAN' });
     if (spreadsheetId) params.set('spreadsheetId', spreadsheetId);
     if (scriptUrl) params.set('scriptUrl', scriptUrl);
 
-    Promise.all([
-      fetch(`/api/sheet-data/HASIL_UJIAN?${params.toString()}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`/api/sheet-data/LOG_UJIAN?${params.toString()}`).then(r => (r.ok ? r.json() : null)).catch(() => null)
-    ]).then(([hasilJson, logJson]) => {
-      let changed = false;
-      if (Array.isArray(hasilJson?.data)) {
-        const merged = mergeRemoteWithLocalCbtResults(hasilJson.data);
-        db.set('cbt_results', merged, { skipPush: true });
-        db.set('cbt_exam_results', merged, { skipPush: true });
-        db.set('hasil_ujian', merged, { skipPush: true });
-        changed = true;
-      }
-      if (Array.isArray(logJson?.data) && logJson.data.length > 0) {
-        db.set('exam_logs', logJson.data, { skipPush: true });
-        db.set('cbt_proktor_logs', logJson.data, { skipPush: true });
-        changed = true;
-      }
-      if (changed) setDataRefreshTrigger(prev => prev + 1);
-    }).catch(() => {});
+    fetch(`/api/sync-sheets?${params.toString()}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(json => {
+        const map = json?.data;
+        if (!map || typeof map !== 'object') return;
+        let changed = false;
+        if (Array.isArray(map.HASIL_UJIAN)) {
+          const merged = mergeRemoteWithLocalCbtResults(map.HASIL_UJIAN);
+          db.set('cbt_results', merged, { skipPush: true });
+          db.set('cbt_exam_results', merged, { skipPush: true });
+          db.set('hasil_ujian', merged, { skipPush: true });
+          changed = true;
+        }
+        if (Array.isArray(map.LOG_UJIAN) && map.LOG_UJIAN.length > 0) {
+          db.set('exam_logs', map.LOG_UJIAN, { skipPush: true });
+          db.set('cbt_proktor_logs', map.LOG_UJIAN, { skipPush: true });
+          changed = true;
+        }
+        if (changed) setDataRefreshTrigger(prev => prev + 1);
+      })
+      .catch(() => {});
   }, [activeTab, settings?.spreadsheetId, settings?.scriptUrl]);
 
   const lastTugasTabPullRef = useRef<number>(0);
   useEffect(() => {
     if (activeTab !== 'tugas-materi') return;
     const now = Date.now();
-    if (now - lastTugasTabPullRef.current < 8000) return;
+    if (now - lastTugasTabPullRef.current < 15000) return;
     lastTugasTabPullRef.current = now;
 
     const spreadsheetId = settings?.spreadsheetId || DEFAULT_APP_CONFIG.spreadsheetId;
     const scriptUrl = (settings?.scriptUrl || (settings as any)?.gasUrl || DEFAULT_APP_CONFIG.scriptUrl || '').trim();
-    const params = new URLSearchParams({ force: 'true' });
+    const params = new URLSearchParams();
     if (spreadsheetId) params.set('spreadsheetId', spreadsheetId);
     if (scriptUrl) params.set('scriptUrl', scriptUrl);
 
